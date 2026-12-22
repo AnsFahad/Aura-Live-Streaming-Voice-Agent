@@ -4,6 +4,7 @@ import os
 from app.config import settings
 from app.vad.silero import SileroVAD, VoiceActivityDetector
 from app.llm.sentence_buffer import SentenceBoundaryBuffer
+from app.tts.cartesia_stream import CartesiaStreamingTTS
 
 def test_silero_vad_initialization():
     assert os.path.exists(settings.VAD_MODEL_PATH), "VAD ONNX model file must exist"
@@ -84,3 +85,14 @@ def test_sentence_boundary_buffering_skips_mermaid_blocks():
     assert "flowchart" not in joined
     assert "mermaid" not in joined
     assert "Root (10)" not in joined
+
+
+def test_cartesia_set_voice_updates_active_voice():
+    tts = CartesiaStreamingTTS(context_id="test-session")
+    original_voice = tts.voice_id
+
+    assert tts.set_voice("  694f9389-aac1-45b6-b726-9d9369183238  ") is True
+    assert tts.voice_id == "694f9389-aac1-45b6-b726-9d9369183238"
+    assert tts.set_voice("   ") is False
+    assert tts.voice_id == "694f9389-aac1-45b6-b726-9d9369183238"
+    assert original_voice != ""

@@ -4,12 +4,100 @@ import json
 import logging
 import math
 import struct
+import time
 import uuid
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Dict, List, Optional
+import httpx
 import websockets
 from app.config import settings
 
 logger = logging.getLogger("aura.tts")
+
+_CARTESIA_VOICES_CACHE: Dict[str, object] = {
+    "api_key": "",
+    "expires_at": 0.0,
+    "voices": [],
+}
+
+
+async def list_cartesia_voices() -> List[Dict[str, str]]:
+    """
+    Fetches English voices available for the configured Cartesia API key.
+    Caches results briefly in memory and always includes the configured default voice.
+    """
+    if settings.is_mock_tts:
+        return []
+
+    now = time.monotonic()
+    if (
+        _CARTESIA_VOICES_CACHE.get("api_key") == settings.CARTESIA_API_KEY
+        and now < float(_CARTESIA_VOICES_CACHE.get("expires_at", 0.0))
+        and _CARTESIA_VOICES_CACHE.get("voices")
+    ):
+        return list(_CARTESIA_VOICES_CACHE["voices"])  # type: ignore[arg-type]
+
+    voices: List[Dict[str, str]] = []
+    seen_ids = set()
+
+    for version in ("2026-08-14", "2025-04-16"):
+        headers = {
+            "X-API-Key": settings.CARTESIA_API_KEY,
+            "Cartesia-Version": version,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                resp = await client.get(
+                    "https://api.cartesia.ai/voices",
+                    params={"limit": 100},
+                    headers=headers,
+                )
+            if resp.status_code != 200:
+                logger.warning(f"Cartesia /voices HTTP {resp.status_code} (ver={version}): {resp.text[:200]}")
+                continue
+
+            payload = resp.json()
+            raw_list = payload.get("data", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+
+            english_items = [
+                v for v in raw_list
+                if isinstance(v, dict) and (v.get("language") or "en").lower().startswith("en")
+            ]
+            source_items = english_items or [v for v in raw_list if isinstance(v, dict)]
+
+            for item in source_items:
+                vid = (item.get("id") or "").strip()
+                name = (item.get("name") or "").strip()
+                if not vid or not name or vid in seen_ids:
+                    continue
+                seen_ids.add(vid)
+                voices.append({
+                    "id": vid,
+                    "name": name,
+                    "gender": (item.get("gender") or "").strip(),
+                    "description": (item.get("description") or "").strip(),
+                })
+            if voices:
+                break
+        except Exception as e:
+            logger.warning(f"Failed fetching Cartesia voices (ver={version}): {e}")
+
+    default_id = (settings.CARTESIA_VOICE_ID or "").strip()
+    if default_id and default_id not in seen_ids:
+        voices.insert(0, {
+            "id": default_id,
+            "name": "Barbershop Man (Default)",
+            "gender": "masculine",
+            "description": "Default configured Cartesia voice",
+        })
+    elif default_id:
+        voices.sort(key=lambda v: (0 if v["id"] == default_id else 1, v["name"].lower()))
+
+    if voices:
+        _CARTESIA_VOICES_CACHE["api_key"] = settings.CARTESIA_API_KEY
+        _CARTESIA_VOICES_CACHE["expires_at"] = now + 300.0
+        _CARTESIA_VOICES_CACHE["voices"] = list(voices)
+
+    return voices
 
 class CartesiaStreamingTTS:
     """
@@ -25,6 +113,15 @@ class CartesiaStreamingTTS:
         self.is_mock = settings.is_mock_tts
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
         self._connected = False
+
+    def set_voice(self, voice_id: str) -> bool:
+        """Updates active Cartesia voice ID for subsequent synthesis chunks."""
+        clean_id = (voice_id or "").strip()
+        if not clean_id:
+            return False
+        self.voice_id = clean_id
+        logger.info(f"Session {self.context_id} Cartesia voice updated to {clean_id}")
+        return True
 
     async def connect(self):
         """Connects to Cartesia TTS WebSocket."""

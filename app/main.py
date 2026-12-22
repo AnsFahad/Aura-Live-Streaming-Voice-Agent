@@ -9,6 +9,7 @@ from pathlib import Path
 
 from app.config import settings
 from app.session import SessionContext
+from app.tts.cartesia_stream import list_cartesia_voices
 
 # Configure structured logging
 logging.basicConfig(
@@ -105,6 +106,15 @@ async def websocket_chat_endpoint(websocket: WebSocket):
                                 await session.asr.inject_client_transcript(user_text, is_final=False)
                     elif data.get("type") == "barge_in_interrupt":
                         await session._trigger_barge_in()
+                    elif data.get("type") == "set_voice":
+                        voice_id = (data.get("voice_id") or "").strip()
+                        if voice_id:
+                            updated = session.set_voice(voice_id)
+                            await session._send_control({
+                                "type": "voice_updated",
+                                "voice_id": session.tts.voice_id,
+                                "updated": updated
+                            })
                     elif data.get("type") == "ping":
                         await session._send_control({"type": "pong"})
                 except Exception as e:
@@ -138,6 +148,18 @@ async def get_system_config():
         "tts_provider": f"Cartesia AI ({settings.CARTESIA_MODEL})" if not settings.is_mock_tts else "Cartesia AI (Simulation)",
         "sentence_boundary_buffering": True,
         "barge_in_enabled": True
+    }
+
+
+@app.get("/api/voices")
+async def get_available_voices():
+    if settings.is_mock_tts:
+        return {"tts_mode": "mock", "default_voice_id": "", "voices": []}
+    voices = await list_cartesia_voices()
+    return {
+        "tts_mode": "cartesia",
+        "default_voice_id": settings.CARTESIA_VOICE_ID,
+        "voices": voices
     }
 
 # Mount static files and serve frontend

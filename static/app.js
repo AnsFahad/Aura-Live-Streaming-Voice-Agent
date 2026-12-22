@@ -25,6 +25,12 @@ class AuraVoiceClient {
         this.speechQueue = [];
         this.isSpeakingQueueActive = false;
         this.selectedVoice = null;
+        this.fallbackBrowserVoice = null;
+        this.usingCartesiaVoices = false;
+        this.serverVoicesLoaded = false;
+        this.cartesiaVoiceId = this.getStoredPref("aura_cartesia_voice_id");
+        this.savedBrowserVoiceName = this.getStoredPref("aura_browser_voice_name");
+        this.userSelectedBrowserVoice = false;
         this.currentUtterance = null; // Strong reference to prevent V8 GC bug
         this.utteranceStartedAt = 0;
         this.audioMode = "headphones";
@@ -77,9 +83,38 @@ class AuraVoiceClient {
         this.initMermaid();
         this.initEventListeners();
         this.initVoiceSelector();
+        this.loadServerVoices();
         this.initSpeechRecognition();
         this.connectWebSocket();
         this.startKeepAliveWatchdog();
+    }
+
+    getStoredPref(key) {
+        try {
+            return window.localStorage ? (window.localStorage.getItem(key) || "") : "";
+        } catch (e) {
+            return "";
+        }
+    }
+
+    setStoredPref(key, value) {
+        try {
+            if (window.localStorage) {
+                window.localStorage.setItem(key, value || "");
+            }
+        } catch (e) {}
+    }
+
+    flashStatusSub(message) {
+        if (!this.statusSub) return;
+        this.statusSub.textContent = message;
+        if (this.flashStatusTimer) clearTimeout(this.flashStatusTimer);
+        this.flashStatusTimer = setTimeout(() => {
+            if (this.orbStage) {
+                const state = this.orbStage.getAttribute("data-orb-state") || "ready";
+                this.setOrbState(state);
+            }
+        }, 2200);
     }
 
     initEventListeners() {
@@ -231,11 +266,38 @@ class AuraVoiceClient {
     }
 
     initVoiceSelector() {
-        if (!("speechSynthesis" in window)) return;
+        this.populateBrowserVoices = () => {
+            if (!("speechSynthesis" in window)) return;
+            const voices = window.speechSynthesis.getVoices() || [];
+            const englishVoices = voices.filter((v) => v.lang && v.lang.startsWith("en"));
 
-        const populateVoices = () => {
-            const voices = window.speechSynthesis.getVoices();
-            if (!this.voiceSelect) return;
+            // Sort reliable local OS voices before remote browser voices
+            englishVoices.sort((a, b) => Number(Boolean(b.localService)) - Number(Boolean(a.localService)));
+
+            let bestLocalVoice = null;
+            let firstLocalEnglish = null;
+            englishVoices.forEach((v) => {
+                const isPreferredName =
+                    v.name.includes("Natural") ||
+                    v.name.includes("Jenny") ||
+                    v.name.includes("Aria") ||
+                    v.name.includes("Samantha") ||
+                    v.name.includes("Zira") ||
+                    v.name.includes("David") ||
+                    v.name.includes("Daniel");
+                if (v.localService) {
+                    if (!firstLocalEnglish) firstLocalEnglish = v;
+                    if (!bestLocalVoice && isPreferredName) bestLocalVoice = v;
+                }
+            });
+            this.fallbackBrowserVoice = bestLocalVoice || firstLocalEnglish || null;
+
+            // If Production Cartesia voices are active, keep the dropdown populated with Cartesia voices
+            if (this.usingCartesiaVoices || !this.voiceSelect) return;
+
+            const currentVal = this.userSelectedBrowserVoice
+                ? this.voiceSelect.value
+                : (this.savedBrowserVoiceName || "");
 
             this.voiceSelect.innerHTML = "";
             const defaultOpt = document.createElement("option");
@@ -243,35 +305,17 @@ class AuraVoiceClient {
             defaultOpt.textContent = "System Default Voice (Auto)";
             this.voiceSelect.appendChild(defaultOpt);
 
-            let bestLocalVoice = null;
-            let firstLocalEnglish = null;
-
-            voices.forEach((v) => {
-                if (v.lang.startsWith("en")) {
-                    const opt = document.createElement("option");
-                    opt.value = v.name;
-                    opt.textContent = `${v.name} (${v.lang})`;
-                    this.voiceSelect.appendChild(opt);
-
-                    const isPreferredName =
-                        v.name.includes("Natural") ||
-                        v.name.includes("Jenny") ||
-                        v.name.includes("Aria") ||
-                        v.name.includes("Samantha") ||
-                        v.name.includes("Zira") ||
-                        v.name.includes("David") ||
-                        v.name.includes("Daniel");
-
-                    if (v.localService) {
-                        if (!firstLocalEnglish) firstLocalEnglish = v;
-                        if (!bestLocalVoice && isPreferredName) bestLocalVoice = v;
-                    }
-                }
+            englishVoices.forEach((v) => {
+                const opt = document.createElement("option");
+                opt.value = v.name;
+                opt.textContent = v.localService
+                    ? `${v.name} (${v.lang})`
+                    : `${v.name} (${v.lang}, Cloud)`;
+                this.voiceSelect.appendChild(opt);
             });
 
-            // Never auto-select remote Google voices (they frequently mute/hang in Chrome);
-            // use local OS voice or System Default ("") cleanly.
-            const chosen = bestLocalVoice || firstLocalEnglish || null;
+            const preserved = currentVal ? englishVoices.find((v) => v.name === currentVal) : null;
+            const chosen = preserved || bestLocalVoice || firstLocalEnglish || null;
             if (chosen) {
                 this.voiceSelect.value = chosen.name;
                 this.selectedVoice = chosen;
@@ -281,16 +325,76 @@ class AuraVoiceClient {
             }
         };
 
-        populateVoices();
-        if (speechSynthesis.onvoiceschanged !== undefined) {
-            speechSynthesis.onvoiceschanged = populateVoices;
+        this.populateBrowserVoices();
+        if ("speechSynthesis" in window && speechSynthesis.onvoiceschanged !== undefined) {
+            speechSynthesis.onvoiceschanged = () => this.populateBrowserVoices();
         }
 
         if (this.voiceSelect) {
             this.voiceSelect.addEventListener("change", () => {
-                const voices = window.speechSynthesis.getVoices();
-                this.selectedVoice = voices.find(v => v.name === this.voiceSelect.value) || null;
+                const val = this.voiceSelect.value;
+                if (this.usingCartesiaVoices) {
+                    this.cartesiaVoiceId = val;
+                    this.setStoredPref("aura_cartesia_voice_id", val);
+                    this.sendVoicePreference();
+                    const chosenOption = this.voiceSelect.options[this.voiceSelect.selectedIndex];
+                    const voiceLabel = chosenOption ? chosenOption.textContent : "selected voice";
+                    this.flashStatusSub(`Cartesia voice switched to ${voiceLabel}`);
+                } else {
+                    this.userSelectedBrowserVoice = true;
+                    this.setStoredPref("aura_browser_voice_name", val);
+                    const voices = ("speechSynthesis" in window) ? window.speechSynthesis.getVoices() : [];
+                    this.selectedVoice = voices.find((v) => v.name === val) || null;
+                    const voiceLabel = this.selectedVoice ? this.selectedVoice.name : "System Default Voice (Auto)";
+                    this.flashStatusSub(`Voice switched to ${voiceLabel}`);
+                }
             });
+        }
+    }
+
+    async loadServerVoices() {
+        try {
+            const resp = await fetch("/api/voices");
+            if (!resp.ok) return;
+            const data = await resp.json();
+
+            if (data.tts_mode === "cartesia" && Array.isArray(data.voices) && data.voices.length > 0 && this.voiceSelect) {
+                this.usingCartesiaVoices = true;
+                this.serverVoicesLoaded = true;
+
+                this.voiceSelect.innerHTML = "";
+                data.voices.forEach((v) => {
+                    const opt = document.createElement("option");
+                    opt.value = v.id;
+                    opt.textContent = v.gender ? `${v.name} (${v.gender})` : v.name;
+                    if (v.description) opt.title = v.description;
+                    this.voiceSelect.appendChild(opt);
+                });
+
+                const validSaved = this.cartesiaVoiceId && data.voices.some((v) => v.id === this.cartesiaVoiceId);
+                const chosenId = validSaved
+                    ? this.cartesiaVoiceId
+                    : (data.default_voice_id || data.voices[0].id);
+
+                this.cartesiaVoiceId = chosenId;
+                this.voiceSelect.value = chosenId;
+                this.sendVoicePreference();
+            } else {
+                this.usingCartesiaVoices = false;
+                this.serverVoicesLoaded = true;
+                if (this.populateBrowserVoices) this.populateBrowserVoices();
+            }
+        } catch (err) {
+            console.warn("Could not load server voice catalog:", err);
+        }
+    }
+
+    sendVoicePreference() {
+        if (this.usingCartesiaVoices && this.cartesiaVoiceId && this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({
+                type: "set_voice",
+                voice_id: this.cartesiaVoiceId
+            }));
         }
     }
 
@@ -531,6 +635,7 @@ class AuraVoiceClient {
                 this.isRecording ? "listening" : "ready",
                 this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk"
             );
+            this.sendVoicePreference();
         };
 
         this.ws.onmessage = async (event) => {
@@ -565,6 +670,20 @@ class AuraVoiceClient {
                     this.isMockMode = (modes.tts_mode === "mock");
                     this.valMode.textContent = this.isMockMode ? "Simulation" : "Production";
                 }
+                if (msg.modes && msg.modes.tts_mode === "cartesia") {
+                    if (!this.usingCartesiaVoices) {
+                        this.loadServerVoices();
+                    } else {
+                        this.sendVoicePreference();
+                    }
+                } else if (msg.modes && msg.modes.tts_mode === "mock") {
+                    this.usingCartesiaVoices = false;
+                    if (this.populateBrowserVoices) this.populateBrowserVoices();
+                }
+                break;
+
+            case "voice_updated":
+                console.log("Backend TTS voice updated:", msg.voice_id);
                 break;
 
             case "vad_activity":
@@ -649,8 +768,9 @@ class AuraVoiceClient {
             this.utteranceStartedAt = Date.now();
             window._activeUtterance = utterance;
 
-            if (!useDefaultVoice && this.selectedVoice) {
-                utterance.voice = this.selectedVoice;
+            const activeVoice = this.usingCartesiaVoices ? this.fallbackBrowserVoice : this.selectedVoice;
+            if (!useDefaultVoice && activeVoice) {
+                utterance.voice = activeVoice;
             }
 
             let completed = false;
@@ -687,11 +807,10 @@ class AuraVoiceClient {
             utterance.onerror = (err) => {
                 if (completed) return;
                 console.warn("SpeechSynthesis error:", err && err.error ? err.error : err);
-                // If custom/remote voice failed, retry once with OS default voice
+                // If custom/remote browser voice failed, retry once with OS default without erasing selection
                 if (!useDefaultVoice && utterance.voice) {
                     completed = true;
                     clearTimeout(failsafeTimer);
-                    this.selectedVoice = null;
                     speakAttempt(true);
                     return;
                 }

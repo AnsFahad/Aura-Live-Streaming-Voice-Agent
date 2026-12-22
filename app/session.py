@@ -69,6 +69,10 @@ class SessionContext:
         self.asr_task = asyncio.create_task(self._listen_to_asr())
         logger.info(f"Session {self.session_id} started.")
 
+    def set_voice(self, voice_id: str) -> bool:
+        """Updates active TTS voice for subsequent replies in this session."""
+        return self.tts.set_voice(voice_id)
+
     async def handle_audio_frame(self, pcm_bytes: bytes):
         """Processes incoming 16kHz PCM audio bytes from client."""
         if not self.is_active:
