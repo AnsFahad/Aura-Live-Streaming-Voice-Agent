@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     # Cartesia AI TTS Configuration
     CARTESIA_API_KEY: str = os.getenv("CARTESIA_API_KEY", "")
     CARTESIA_VOICE_ID: str = os.getenv("CARTESIA_VOICE_ID", "a0e99841-438c-4a64-b679-ae501e7d6091")  # Barbershop Man / British/American natural
-    CARTESIA_MODEL: str = "sonic-english"
+    CARTESIA_MODEL: str = os.getenv("CARTESIA_MODEL", "sonic-3.6")
     CARTESIA_WS_URL: str = "wss://api.cartesia.ai/tts/websocket"
 
     # Simulation / Mock Mode

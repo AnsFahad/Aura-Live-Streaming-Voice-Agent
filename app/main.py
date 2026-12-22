@@ -65,9 +65,9 @@ async def websocket_chat_endpoint(websocket: WebSocket):
             "session_id": session_id,
             "sample_rate": settings.SAMPLE_RATE,
             "modes": {
-                "asr_mode": "mock" if settings.is_mock_asr else "deepgram",
+                "asr_mode": "mock" if session.asr.is_mock else "deepgram",
                 "llm_mode": "mock" if settings.is_mock_llm else "groq/llama3",
-                "tts_mode": "mock" if settings.is_mock_tts else "cartesia",
+                "tts_mode": "mock" if session.tts.is_mock else "cartesia",
                 "vad_mode": "silero_onnx"
             }
         })

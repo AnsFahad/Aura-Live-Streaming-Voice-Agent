@@ -30,7 +30,7 @@ class CartesiaStreamingTTS:
             logger.info("CartesiaStreamingTTS connected in MOCK / OFFLINE mode.")
             return
 
-        url = f"{settings.CARTESIA_WS_URL}?api_key={self.api_key}&cartesia_version=2024-06-10"
+        url = f"{settings.CARTESIA_WS_URL}?api_key={self.api_key}&cartesia_version=2026-08-14"
         try:
             self.ws = await websockets.connect(url)
             self._connected = True
@@ -72,6 +72,8 @@ class CartesiaStreamingTTS:
         try:
             if not self.ws:
                 await self.connect()
+                if self.is_mock or not self.ws:
+                    return
 
             await self.ws.send(json.dumps(payload))
 
@@ -88,6 +90,10 @@ class CartesiaStreamingTTS:
                         b64_audio = data.get("data", "")
                         if b64_audio:
                             yield base64.b64decode(b64_audio)
+                    elif data.get("type") == "error" or data.get("error"):
+                        logger.error(f"Cartesia TTS API error: {data}")
+                        self.is_mock = True
+                        break
                     elif data.get("done", False) or data.get("type") == "done":
                         break
         except asyncio.CancelledError:
@@ -100,7 +106,9 @@ class CartesiaStreamingTTS:
                     pass
             raise
         except Exception as e:
-            logger.error(f"Error in Cartesia TTS stream: {e}")
+            logger.error(f"Error in Cartesia TTS stream: {e}. Falling back to browser TTS.")
+            self.ws = None
+            self.is_mock = True
 
     async def _mock_stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:
         """

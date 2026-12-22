@@ -231,8 +231,8 @@ class SessionContext:
                 "ttfa_ms": ttfa_ms
             })
 
-        if settings.is_mock_tts:
-            # Deliver sentence chunk to client immediately for instant voice playback
+        if self.tts.is_mock or settings.is_mock_tts:
+            # Deliver sentence chunk to client immediately for instant browser voice playback
             await self._send_control({
                 "type": "speak_sentence",
                 "text": sentence,
@@ -240,8 +240,20 @@ class SessionContext:
             })
             return
 
+        bytes_sent = 0
         async for audio_chunk in self.tts.stream_speech(sentence, is_last_chunk=is_last):
-            await self.client_ws.send_bytes(audio_chunk)
+            if audio_chunk:
+                bytes_sent += len(audio_chunk)
+                await self.client_ws.send_bytes(audio_chunk)
+
+        # Automatic fallback to browser speech synthesis if Cartesia yielded no audio
+        if bytes_sent == 0:
+            logger.warning("Cartesia yielded 0 audio bytes; falling back to browser speak_sentence.")
+            await self._send_control({
+                "type": "speak_sentence",
+                "text": sentence,
+                "is_last": is_last
+            })
 
     async def _trigger_barge_in(self):
         """

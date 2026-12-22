@@ -20,7 +20,9 @@ class AuraVoiceClient {
         this.isSpeakingQueueActive = false;
         this.selectedVoice = null;
         this.currentUtterance = null; // Strong reference to prevent V8 GC bug
+        this.utteranceStartedAt = 0;
         this.audioMode = "headphones";
+        this.audioUnlocked = false;
 
         // Keep-alive intervals
         this.heartbeatInterval = null;
@@ -80,7 +82,9 @@ class AuraVoiceClient {
             if (!this.voiceSelect || voices.length === 0) return;
 
             this.voiceSelect.innerHTML = "";
-            let bestVoice = null;
+            let bestLocalVoice = null;
+            let firstLocalEnglish = null;
+            let fallbackRemoteVoice = null;
 
             voices.forEach((v) => {
                 if (v.lang.startsWith("en")) {
@@ -89,17 +93,29 @@ class AuraVoiceClient {
                     opt.textContent = `${v.name} (${v.lang})`;
                     this.voiceSelect.appendChild(opt);
 
-                    if (!bestVoice && (v.name.includes("Natural") || v.name.includes("Google") || v.name.includes("Jenny") || v.name.includes("Aria") || v.name.includes("Samantha"))) {
-                        bestVoice = v;
+                    const isPreferredName =
+                        v.name.includes("Natural") ||
+                        v.name.includes("Jenny") ||
+                        v.name.includes("Aria") ||
+                        v.name.includes("Samantha") ||
+                        v.name.includes("Zira") ||
+                        v.name.includes("David") ||
+                        v.name.includes("Daniel");
+
+                    if (v.localService) {
+                        if (!firstLocalEnglish) firstLocalEnglish = v;
+                        if (!bestLocalVoice && isPreferredName) bestLocalVoice = v;
+                    } else if (!fallbackRemoteVoice && (isPreferredName || v.name.includes("Google"))) {
+                        fallbackRemoteVoice = v;
                     }
                 }
             });
 
-            if (bestVoice) {
-                this.voiceSelect.value = bestVoice.name;
-                this.selectedVoice = bestVoice;
-            } else if (voices.length > 0) {
-                this.selectedVoice = voices[0];
+            // Prefer local OS voices over remote cloud voices to avoid silent browser blocks
+            const chosen = bestLocalVoice || firstLocalEnglish || fallbackRemoteVoice || voices[0];
+            if (chosen) {
+                this.voiceSelect.value = chosen.name;
+                this.selectedVoice = chosen;
             }
         };
 
@@ -231,13 +247,22 @@ class AuraVoiceClient {
             }
         }, 2000);
 
-        // 3. SpeechSynthesis unfreeze timer (prevents Chrome 15s engine freeze)
+        // 3. SpeechSynthesis unfreeze timer (only for long local-voice utterances > 10s;
+        // calling pause/resume early breaks Chrome remote Google voices & mobile TTS)
         setInterval(() => {
-            if (window.speechSynthesis && window.speechSynthesis.speaking) {
-                window.speechSynthesis.pause();
-                window.speechSynthesis.resume();
+            if (
+                window.speechSynthesis &&
+                window.speechSynthesis.speaking &&
+                this.utteranceStartedAt > 0 &&
+                Date.now() - this.utteranceStartedAt > 10000
+            ) {
+                const activeVoice = this.currentUtterance ? this.currentUtterance.voice : null;
+                if (!activeVoice || activeVoice.localService) {
+                    window.speechSynthesis.pause();
+                    window.speechSynthesis.resume();
+                }
             }
-        }, 3000);
+        }, 4000);
     }
 
     connectWebSocket() {
@@ -339,60 +364,79 @@ class AuraVoiceClient {
         this.isSpeakingQueueActive = true;
         this.isPlayingAudio = true;
         this.orb.classList.add("speaking");
-        this.statusLabel.textContent = "Aura speaking... (Speak to interrupt)";
+        this.statusLabel.textContent =
+            this.audioMode === "speakers" ? "Aura speaking..." : "Aura speaking... (Speak to interrupt)";
 
-        if ("speechSynthesis" in window) {
-            window.speechSynthesis.resume();
+        if (this.audioMode === "speakers" && this.recognition && this.recognitionRunning) {
+            try { this.recognition.stop(); } catch (e) {}
         }
 
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.rate = 1.15;
-        utterance.pitch = 1.0;
-
-        // Store strong root reference to prevent Chromium Bug #679437 garbage-collection freeze!
-        this.currentUtterance = utterance;
-        window._activeUtterance = utterance;
-
-        if (this.selectedVoice) {
-            utterance.voice = this.selectedVoice;
-        } else {
-            const voices = window.speechSynthesis.getVoices();
-            const preferred = voices.find(v =>
-                v.lang.startsWith("en") &&
-                (v.name.includes("Natural") || v.name.includes("Google") || v.name.includes("Microsoft") || v.name.includes("Jenny"))
-            );
-            if (preferred) utterance.voice = preferred;
-        }
-
-        let completed = false;
-        const completeUtterance = () => {
-            if (completed) return;
-            completed = true;
-            this.isSpeakingQueueActive = false;
-            this.currentUtterance = null;
-            window._activeUtterance = null;
-
-            if (this.speechQueue.length > 0) {
-                this.processSpeechQueue();
-            } else {
-                this.isPlayingAudio = false;
-                this.orb.classList.remove("speaking");
-                this.statusLabel.textContent = this.isRecording ? "Listening... Speak naturally" : "Ready";
-                if (this.isRecording) {
-                    this.safeStartRecognition();
-                }
+        const speakAttempt = (useDefaultVoice) => {
+            if ("speechSynthesis" in window) {
+                window.speechSynthesis.resume();
             }
+
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.rate = 1.1;
+            utterance.pitch = 1.0;
+            utterance.volume = 1.0;
+
+            // Store strong root reference to prevent Chromium Bug #679437 garbage-collection freeze!
+            this.currentUtterance = utterance;
+            this.utteranceStartedAt = Date.now();
+            window._activeUtterance = utterance;
+
+            if (!useDefaultVoice && this.selectedVoice) {
+                utterance.voice = this.selectedVoice;
+            }
+
+            let completed = false;
+            const failsafeMs = Math.max(8000, text.length * 90);
+            const failsafeTimer = setTimeout(() => {
+                if (!completed) completeUtterance();
+            }, failsafeMs);
+
+            const completeUtterance = () => {
+                if (completed) return;
+                completed = true;
+                clearTimeout(failsafeTimer);
+                this.isSpeakingQueueActive = false;
+                this.currentUtterance = null;
+                this.utteranceStartedAt = 0;
+                window._activeUtterance = null;
+
+                if (this.speechQueue.length > 0) {
+                    this.processSpeechQueue();
+                } else {
+                    this.isPlayingAudio = false;
+                    this.orb.classList.remove("speaking");
+                    this.statusLabel.textContent = this.isRecording ? "Listening... Speak naturally" : "Ready";
+                    if (this.isRecording) {
+                        const resumeDelay = this.audioMode === "speakers" ? 350 : 0;
+                        setTimeout(() => this.safeStartRecognition(), resumeDelay);
+                    }
+                }
+            };
+
+            utterance.onend = completeUtterance;
+            utterance.onerror = (err) => {
+                if (completed) return;
+                console.warn("SpeechSynthesis error:", err && err.error ? err.error : err);
+                // If custom/remote voice failed, retry once with OS default voice
+                if (!useDefaultVoice && utterance.voice) {
+                    completed = true;
+                    clearTimeout(failsafeTimer);
+                    this.selectedVoice = null;
+                    speakAttempt(true);
+                    return;
+                }
+                completeUtterance();
+            };
+
+            window.speechSynthesis.speak(utterance);
         };
 
-        utterance.onend = completeUtterance;
-        utterance.onerror = completeUtterance;
-
-        // Failsafe watchdog timer (5s max per sentence)
-        setTimeout(() => {
-            if (!completed) completeUtterance();
-        }, 5000);
-
-        window.speechSynthesis.speak(utterance);
+        speakAttempt(false);
     }
 
     handleBargeInInterruption(msg) {
@@ -413,7 +457,32 @@ class AuraVoiceClient {
         }
     }
 
+    unlockAudioPlayback() {
+        try {
+            if (!this.audioContext) {
+                this.audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+            }
+            if (this.audioContext.state === "suspended") {
+                this.audioContext.resume();
+            }
+        } catch (e) {}
+
+        if ("speechSynthesis" in window) {
+            try {
+                window.speechSynthesis.resume();
+                // Prime speechSynthesis once synchronously inside a user gesture for Safari/mobile Chrome
+                if (!this.audioUnlocked && !this.isPlayingAudio) {
+                    const primer = new SpeechSynthesisUtterance("");
+                    primer.volume = 0;
+                    window.speechSynthesis.speak(primer);
+                }
+            } catch (e) {}
+        }
+        this.audioUnlocked = true;
+    }
+
     stopResponse() {
+        this.unlockAudioPlayback();
         console.warn("🛑 MANUAL STOP RESPONSE clicked by user.");
         this.flushAudioPlayback();
 
@@ -446,16 +515,8 @@ class AuraVoiceClient {
 
     async startMicrophone() {
         try {
-            if ("speechSynthesis" in window) {
-                window.speechSynthesis.resume();
-            }
-
-            if (!this.audioContext) {
-                this.audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-            }
-            if (this.audioContext.state === "suspended") {
-                await this.audioContext.resume();
-            }
+            // Unlock audio synchronously inside click gesture before awaiting mic permissions
+            this.unlockAudioPlayback();
 
             this.micStream = await navigator.mediaDevices.getUserMedia({
                 audio: {
@@ -541,7 +602,10 @@ class AuraVoiceClient {
             this.audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
         }
 
-        const int16 = new Int16Array(arrayBuffer);
+        const evenLen = arrayBuffer.byteLength - (arrayBuffer.byteLength % 2);
+        if (evenLen <= 0) return;
+
+        const int16 = new Int16Array(arrayBuffer, 0, evenLen / 2);
         const float32 = new Float32Array(int16.length);
         for (let i = 0; i < int16.length; i++) {
             float32[i] = int16[i] / 32768.0;
@@ -572,6 +636,10 @@ class AuraVoiceClient {
         this.orb.classList.add("speaking");
         this.statusLabel.textContent = "Aura speaking...";
 
+        if (this.audioMode === "speakers" && this.recognition && this.recognitionRunning) {
+            try { this.recognition.stop(); } catch (e) {}
+        }
+
         source.onended = () => {
             const idx = this.activeSourceNodes.indexOf(source);
             if (idx > -1) this.activeSourceNodes.splice(idx, 1);
@@ -579,6 +647,9 @@ class AuraVoiceClient {
                 this.isPlayingAudio = false;
                 this.orb.classList.remove("speaking");
                 this.statusLabel.textContent = this.isRecording ? "Listening..." : "Ready";
+                if (this.isRecording && this.audioMode === "speakers") {
+                    setTimeout(() => this.safeStartRecognition(), 350);
+                }
             }
         };
     }
@@ -648,6 +719,7 @@ class AuraVoiceClient {
         const text = this.textInput.value.trim();
         if (!text) return;
 
+        this.unlockAudioPlayback();
         this.renderUserMessage(text, true);
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(JSON.stringify({ type: "text_prompt", text: text }));
