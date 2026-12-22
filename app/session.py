@@ -153,6 +153,7 @@ class SessionContext:
         self.first_audio_timestamp = 0.0
 
         start_time = self.speech_end_timestamp or time.perf_counter()
+        self.speech_end_timestamp = 0.0
         logger.info(f"Starting response generation for: '{user_text}'")
 
         # Keep sliding window of last 4 messages to prevent prompt token accumulation & latency drift
@@ -215,7 +216,8 @@ class SessionContext:
                 self.conversation_history.append({"role": "assistant", "content": actual_spoken})
             raise
         finally:
-            self.assistant_is_speaking = False
+            if self.pipeline_task is asyncio.current_task():
+                self.assistant_is_speaking = False
 
     async def _synthesize_and_stream_audio(self, sentence: str, is_last: bool, start_time: float):
         """Streams a sentence chunk through Cartesia TTS or speaks via natural voice."""

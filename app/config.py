@@ -49,16 +49,23 @@ class Settings(BaseSettings):
     # Simulation / Mock Mode
     FORCE_MOCK: bool = os.getenv("FORCE_MOCK", "false").lower() in ("true", "1", "yes")
 
+    @staticmethod
+    def _is_placeholder_key(val: str) -> bool:
+        v = (val or "").strip()
+        return not v or v.startswith("your_") or v.lower() in {
+            "none", "null", "false", "skip", "na", "n/a", "-", "placeholder"
+        }
+
     @property
     def is_mock_asr(self) -> bool:
-        return self.FORCE_MOCK or not self.DEEPGRAM_API_KEY or self.DEEPGRAM_API_KEY.startswith("your_")
+        return self.FORCE_MOCK or self._is_placeholder_key(self.DEEPGRAM_API_KEY)
 
     @property
     def is_mock_llm(self) -> bool:
-        return self.FORCE_MOCK or not self.GROQ_API_KEY or self.GROQ_API_KEY.startswith("your_")
+        return self.FORCE_MOCK or self._is_placeholder_key(self.GROQ_API_KEY)
 
     @property
     def is_mock_tts(self) -> bool:
-        return self.FORCE_MOCK or not self.CARTESIA_API_KEY or self.CARTESIA_API_KEY.startswith("your_")
+        return self.FORCE_MOCK or self._is_placeholder_key(self.CARTESIA_API_KEY)
 
 settings = Settings()
