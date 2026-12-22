@@ -1,14 +1,14 @@
 :root {
-    --bg-studio: #090B10;
-    --bg-panel: #10131B;
-    --bg-elevated: #161A25;
-    --bg-inset: #0D1017;
-    --border-subtle: #202636;
-    --border-strong: #2C344A;
+    --bg-studio: #000000;
+    --bg-panel: #0A0A0C;
+    --bg-elevated: #141418;
+    --bg-inset: #050507;
+    --border-subtle: #1C1C21;
+    --border-strong: #2A2A32;
 
-    --text-primary: #F1F5F9;
-    --text-muted: #CBD5E1;
-    --text-dim: #94A3B8;
+    --text-primary: #F4F4F5;
+    --text-muted: #A1A1AA;
+    --text-dim: #71717A;
 
     --accent-sky: #38BDF8;
     --accent-indigo: #818CF8;
@@ -58,7 +58,7 @@ html, body {
     height: 58px;
     padding: 0 1.5rem;
     border-bottom: 1px solid var(--border-subtle);
-    background-color: rgba(16, 19, 27, 0.92);
+    background-color: rgba(5, 5, 7, 0.94);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -673,7 +673,7 @@ html, body {
     justify-content: space-between;
     gap: 0.5rem;
     padding: 0.4rem 0.65rem;
-    background-color: rgba(22, 26, 37, 0.75);
+    background-color: rgba(20, 20, 24, 0.85);
     border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -787,7 +787,7 @@ html, body {
 .diagram-modal-backdrop {
     position: absolute;
     inset: 0;
-    background-color: rgba(9, 11, 16, 0.84);
+    background-color: rgba(0, 0, 0, 0.86);
     backdrop-filter: blur(4px);
 }
 
@@ -965,7 +965,7 @@ html, body {
     height: 100%;
     border-radius: 3px;
     background-color: var(--bg-elevated);
-    border: 1px solid rgba(44, 52, 74, 0.5);
+    border: 1px solid rgba(39, 39, 42, 0.75);
     transition: background-color 0.08s ease, box-shadow 0.08s ease, border-color 0.08s ease;
 }
 
@@ -1025,7 +1025,7 @@ html, body {
     justify-content: space-between;
     gap: 0.5rem;
     padding: 0.34rem 0;
-    border-bottom: 1px solid rgba(32, 38, 54, 0.6);
+    border-bottom: 1px solid rgba(39, 39, 42, 0.65);
     font-size: 0.72rem;
 }
 
