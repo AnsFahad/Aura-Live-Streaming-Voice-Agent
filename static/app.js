@@ -79,12 +79,16 @@ class AuraVoiceClient {
 
         const populateVoices = () => {
             const voices = window.speechSynthesis.getVoices();
-            if (!this.voiceSelect || voices.length === 0) return;
+            if (!this.voiceSelect) return;
 
             this.voiceSelect.innerHTML = "";
+            const defaultOpt = document.createElement("option");
+            defaultOpt.value = "";
+            defaultOpt.textContent = "System Default Voice (Auto)";
+            this.voiceSelect.appendChild(defaultOpt);
+
             let bestLocalVoice = null;
             let firstLocalEnglish = null;
-            let fallbackRemoteVoice = null;
 
             voices.forEach((v) => {
                 if (v.lang.startsWith("en")) {
@@ -105,17 +109,19 @@ class AuraVoiceClient {
                     if (v.localService) {
                         if (!firstLocalEnglish) firstLocalEnglish = v;
                         if (!bestLocalVoice && isPreferredName) bestLocalVoice = v;
-                    } else if (!fallbackRemoteVoice && (isPreferredName || v.name.includes("Google"))) {
-                        fallbackRemoteVoice = v;
                     }
                 }
             });
 
-            // Prefer local OS voices over remote cloud voices to avoid silent browser blocks
-            const chosen = bestLocalVoice || firstLocalEnglish || fallbackRemoteVoice || voices[0];
+            // Never auto-select remote Google voices (they frequently mute/hang in Chrome);
+            // use local OS voice or System Default ("") cleanly.
+            const chosen = bestLocalVoice || firstLocalEnglish || null;
             if (chosen) {
                 this.voiceSelect.value = chosen.name;
                 this.selectedVoice = chosen;
+            } else {
+                this.voiceSelect.value = "";
+                this.selectedVoice = null;
             }
         };
 
@@ -302,6 +308,7 @@ class AuraVoiceClient {
     handleControlMessage(msg) {
         switch (msg.type) {
             case "connected":
+                console.log("Aura connected modes:", msg.modes);
                 if (this.valMode) {
                     const modes = msg.modes || {};
                     this.isMockMode = (modes.tts_mode === "mock");
@@ -326,6 +333,7 @@ class AuraVoiceClient {
                 break;
 
             case "speak_sentence":
+                console.log("TTS browser speech_sentence:", msg.text);
                 this.speakNaturalVoice(msg.text);
                 break;
 

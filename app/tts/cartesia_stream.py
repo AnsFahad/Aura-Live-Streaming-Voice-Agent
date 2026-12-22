@@ -1,8 +1,10 @@
 import asyncio
+import base64
 import json
 import logging
 import math
 import struct
+import uuid
 from typing import AsyncGenerator, Optional
 import websockets
 from app.config import settings
@@ -16,6 +18,7 @@ class CartesiaStreamingTTS:
     """
     def __init__(self, context_id: str):
         self.context_id = context_id
+        self._active_context_id: Optional[str] = None
         self.api_key = settings.CARTESIA_API_KEY
         self.voice_id = settings.CARTESIA_VOICE_ID
         self.model_id = settings.CARTESIA_MODEL
@@ -31,8 +34,12 @@ class CartesiaStreamingTTS:
             return
 
         url = f"{settings.CARTESIA_WS_URL}?api_key={self.api_key}&cartesia_version=2026-08-14"
+        headers = {
+            "X-API-Key": self.api_key,
+            "Cartesia-Version": "2026-08-14"
+        }
         try:
-            self.ws = await websockets.connect(url)
+            self.ws = await websockets.connect(url, additional_headers=headers)
             self._connected = True
             logger.info("Connected to Cartesia AI Sonic WebSocket.")
         except Exception as e:
@@ -43,6 +50,8 @@ class CartesiaStreamingTTS:
     async def stream_speech(self, text_chunk: str, is_last_chunk: bool = False) -> AsyncGenerator[bytes, None]:
         """
         Sends a sentence/clause to Cartesia and streams back raw audio PCM chunks.
+        Uses isolated per-chunk context_id with continue=False so every sentence
+        terminates cleanly with a 'done' signal instead of stalling on continuation.
         Handles barge-in cancellation via asyncio.CancelledError.
         """
         if not text_chunk.strip():
@@ -53,62 +62,84 @@ class CartesiaStreamingTTS:
                 yield audio_chunk
             return
 
-        payload = {
-            "context_id": self.context_id,
-            "model_id": self.model_id,
-            "transcript": text_chunk,
-            "voice": {
-                "mode": "id",
-                "id": self.voice_id
-            },
-            "output_format": {
-                "container": "raw",
-                "encoding": "pcm_s16le",
-                "sample_rate": settings.SAMPLE_RATE
-            },
-            "continue": not is_last_chunk
-        }
+        candidate_models = list(dict.fromkeys([self.model_id, "sonic-3.6", "sonic-3", "sonic-2"]))
 
-        try:
-            if not self.ws:
-                await self.connect()
-                if self.is_mock or not self.ws:
+        for model_candidate in candidate_models:
+            req_context_id = f"{self.context_id}-{uuid.uuid4().hex[:8]}"
+            self._active_context_id = req_context_id
+
+            payload = {
+                "context_id": req_context_id,
+                "model_id": model_candidate,
+                "transcript": text_chunk,
+                "language": "en",
+                "voice": {
+                    "mode": "id",
+                    "id": self.voice_id
+                },
+                "output_format": {
+                    "container": "raw",
+                    "encoding": "pcm_s16le",
+                    "sample_rate": settings.SAMPLE_RATE
+                },
+                "continue": False
+            }
+
+            try:
+                if not self.ws:
+                    await self.connect()
+                    if self.is_mock or not self.ws:
+                        return
+
+                await self.ws.send(json.dumps(payload))
+                yielded_audio = False
+                retry_next_model = False
+
+                while True:
+                    msg = await asyncio.wait_for(self.ws.recv(), timeout=5.0)
+                    if isinstance(msg, bytes):
+                        yielded_audio = True
+                        yield msg
+                    elif isinstance(msg, str):
+                        data = json.loads(msg)
+                        if data.get("type") == "chunk":
+                            b64_audio = data.get("data", "")
+                            if b64_audio:
+                                yielded_audio = True
+                                yield base64.b64decode(b64_audio)
+                        elif data.get("type") == "error" or data.get("error"):
+                            err_text = str(data).lower()
+                            logger.error(f"Cartesia TTS API error ({model_candidate}): {data}")
+                            if "model" in err_text or "sunset" in err_text or "not_found" in err_text:
+                                retry_next_model = True
+                            else:
+                                self.is_mock = True
+                            break
+                        elif data.get("done", False) or data.get("type") in ("done", "flush_done"):
+                            break
+
+                if retry_next_model and not yielded_audio:
+                    continue
+                if yielded_audio:
+                    self.model_id = model_candidate
                     return
+                # No error retry needed, or fatal Cartesia error -> fall back cleanly
+                self.is_mock = True
+                return
 
-            await self.ws.send(json.dumps(payload))
-
-            while True:
-                msg = await self.ws.recv()
-                if isinstance(msg, bytes):
-                    # Binary PCM chunk
-                    yield msg
-                elif isinstance(msg, str):
-                    data = json.loads(msg)
-                    if data.get("type") == "chunk":
-                        # Some versions send base64 audio in JSON
-                        import base64
-                        b64_audio = data.get("data", "")
-                        if b64_audio:
-                            yield base64.b64decode(b64_audio)
-                    elif data.get("type") == "error" or data.get("error"):
-                        logger.error(f"Cartesia TTS API error: {data}")
-                        self.is_mock = True
-                        break
-                    elif data.get("done", False) or data.get("type") == "done":
-                        break
-        except asyncio.CancelledError:
-            logger.info("Cartesia TTS synthesis cancelled due to barge-in.")
-            # Clear Cartesia server context if connected
-            if self.ws and not self.is_mock:
-                try:
-                    await self.ws.send(json.dumps({"context_id": self.context_id, "cancel": True}))
-                except Exception:
-                    pass
-            raise
-        except Exception as e:
-            logger.error(f"Error in Cartesia TTS stream: {e}. Falling back to browser TTS.")
-            self.ws = None
-            self.is_mock = True
+            except asyncio.CancelledError:
+                logger.info("Cartesia TTS synthesis cancelled due to barge-in.")
+                if self.ws and not self.is_mock and self._active_context_id:
+                    try:
+                        await self.ws.send(json.dumps({"context_id": self._active_context_id, "cancel": True}))
+                    except Exception:
+                        pass
+                raise
+            except Exception as e:
+                logger.error(f"Error in Cartesia TTS stream ({model_candidate}): {e}. Falling back to browser TTS.")
+                self.ws = None
+                self.is_mock = True
+                return
 
     async def _mock_stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:
         """
