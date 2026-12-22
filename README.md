@@ -2,9 +2,12 @@
 
 > **Low-latency conversational voice agent using a streaming ASR-LLM-TTS architecture.**
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7.svg)](https://aura-voice-agent-7bh6.onrender.com)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688.svg)](https://fastapi.tiangolo.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+> 🌐 **Live Website:** [https://aura-voice-agent-7bh6.onrender.com](https://aura-voice-agent-7bh6.onrender.com) *(Free Render instances may take ~30–50s to wake up on the first visit after inactivity.)*
 
 Aura is a real-time conversational voice agent designed for ultra-low latency human-to-AI dialogue. Instead of waiting for complete LLM generation, Aura pipelines speech recognition, token generation, and voice synthesis concurrently using **Sentence Boundary Buffering (SBB)** to achieve **sub-500ms Time-To-First-Audio (TTFA)**.
 
