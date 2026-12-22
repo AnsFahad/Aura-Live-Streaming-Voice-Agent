@@ -36,24 +36,37 @@ class AuraVoiceClient {
 
         // DOM Elements
         this.orb = document.getElementById("orb");
+        this.orbStage = document.getElementById("orbStage");
         this.statusLabel = document.getElementById("statusLabel");
+        this.statusSub = document.getElementById("statusSub");
+        this.statePills = document.querySelectorAll("#statePills .state-pill");
         this.btnToggle = document.getElementById("btnToggle");
+        this.btnToggleLabel = this.btnToggle ? this.btnToggle.querySelector(".btn-label") : null;
         this.btnStopResponse = document.getElementById("btnStopResponse");
         this.voiceSelect = document.getElementById("voiceSelect");
         this.audioModeSelect = document.getElementById("audioModeSelect");
+        this.connPill = document.getElementById("connPill");
         this.connDot = document.getElementById("connDot");
         this.connStatus = document.getElementById("connStatus");
         this.chatHistory = document.getElementById("chatHistory");
         this.textInput = document.getElementById("textInput");
         this.btnSend = document.getElementById("btnSend");
         this.vadBar = document.getElementById("vadBar");
+        this.vadSegmentsEl = document.getElementById("vadSegments");
+        this.vadSegments = this.vadSegmentsEl ? Array.from(this.vadSegmentsEl.querySelectorAll(".vad-seg")) : [];
+        this.vadPercent = document.getElementById("vadPercent");
+        this.valTurns = document.getElementById("valTurns");
         this.valTtfa = document.getElementById("valTtfa");
         this.valTtft = document.getElementById("valTtft");
         this.valBargeIn = document.getElementById("valBargeIn");
         this.valMode = document.getElementById("valMode");
 
         this.currentAssistantBubble = null;
+        this.currentAssistantTimeEl = null;
         this.currentUserBubble = null;
+        this.currentUserTimeEl = null;
+        this.turnCount = 0;
+        this.interruptedStateTimer = null;
 
         this.initEventListeners();
         this.initVoiceSelector();
@@ -77,6 +90,96 @@ class AuraVoiceClient {
             this.audioModeSelect.addEventListener("change", (e) => {
                 this.audioMode = e.target.value;
             });
+        }
+    }
+
+    setOrbState(state, statusText) {
+        const subMap = {
+            ready: "Barge-in detection armed on Silero VAD v5",
+            listening: "Streaming 16kHz PCM frames to Deepgram Live ASR",
+            thinking: "Llama 3 sentence boundary buffer active",
+            speaking: this.audioMode === "speakers"
+                ? "Speaker output active (echo gating enabled)"
+                : "Interrupt anytime to trigger full-duplex barge-in",
+            interrupted: "TTS buffer flushed; listening for new input"
+        };
+
+        if (this.interruptedStateTimer) {
+            clearTimeout(this.interruptedStateTimer);
+            this.interruptedStateTimer = null;
+        }
+
+        if (this.orbStage) {
+            this.orbStage.setAttribute("data-orb-state", state);
+        }
+        if (this.orb) {
+            this.orb.classList.toggle("speaking", state === "speaking");
+            this.orb.classList.toggle("interrupted", state === "interrupted");
+        }
+        if (this.statePills && this.statePills.length > 0) {
+            this.statePills.forEach((pill) => {
+                pill.classList.toggle("active", pill.getAttribute("data-state") === state);
+            });
+        }
+        if (statusText && this.statusLabel) {
+            this.statusLabel.textContent = statusText;
+        }
+        if (this.statusSub && subMap[state]) {
+            this.statusSub.textContent = subMap[state];
+        }
+
+        if (state === "interrupted") {
+            this.interruptedStateTimer = setTimeout(() => {
+                if (this.orbStage && this.orbStage.getAttribute("data-orb-state") === "interrupted") {
+                    const nextState = this.isRecording ? "listening" : "ready";
+                    const nextLabel = this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk";
+                    this.setOrbState(nextState, nextLabel);
+                }
+            }, 650);
+        }
+    }
+
+    setToggleButtonRecording(recording) {
+        const label = recording ? "Stop Microphone" : "Start Microphone";
+        if (this.btnToggleLabel) {
+            this.btnToggleLabel.textContent = label;
+        } else if (this.btnToggle) {
+            this.btnToggle.textContent = label;
+        }
+        if (this.btnToggle) {
+            this.btnToggle.classList.toggle("btn-danger", recording);
+            this.btnToggle.classList.toggle("btn-primary", !recording);
+        }
+    }
+
+    updateVadMeter(speechProb) {
+        const pct = Math.max(0, Math.min(100, Math.round((speechProb || 0) * 100)));
+        if (this.vadBar) this.vadBar.style.width = `${pct}%`;
+        if (this.vadPercent) this.vadPercent.textContent = `${pct}%`;
+        if (this.vadSegmentsEl) {
+            this.vadSegmentsEl.setAttribute("aria-valuenow", String(pct));
+        }
+        if (this.vadSegments && this.vadSegments.length > 0) {
+            const activeCount = pct > 0 ? Math.max(1, Math.round((pct / 100) * this.vadSegments.length)) : 0;
+            for (let i = 0; i < this.vadSegments.length; i++) {
+                this.vadSegments[i].classList.toggle("active", i < activeCount);
+            }
+        }
+    }
+
+    formatTimestamp() {
+        return new Date().toLocaleTimeString([], {
+            hour12: false,
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit"
+        });
+    }
+
+    incrementTurnCount() {
+        this.turnCount += 1;
+        if (this.valTurns) {
+            this.valTurns.textContent = `${this.turnCount} ${this.turnCount === 1 ? "turn" : "turns"}`;
         }
     }
 
@@ -188,7 +291,7 @@ class AuraVoiceClient {
             this.lastSubmittedAt = now;
 
             this.renderUserMessage(clean, true);
-            this.statusLabel.textContent = "Thinking...";
+            this.setOrbState("thinking", "Thinking...");
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
                 this.ws.send(JSON.stringify({
                     type: "client_transcript",
@@ -322,8 +425,10 @@ class AuraVoiceClient {
                 if (noSpeechActive && noBuffersActive) {
                     this.activeSourceNodes = [];
                     this.isPlayingAudio = false;
-                    this.orb.classList.remove("speaking");
-                    this.statusLabel.textContent = this.isRecording ? "Listening... Speak naturally" : "Ready";
+                    this.setOrbState(
+                        this.isRecording ? "listening" : "ready",
+                        this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk"
+                    );
                 }
             }
 
@@ -373,8 +478,12 @@ class AuraVoiceClient {
         this.ws.onopen = () => {
             this.lastPongAt = Date.now();
             this.connDot.classList.add("connected");
+            if (this.connPill) this.connPill.classList.add("is-connected");
             this.connStatus.textContent = "Connected";
-            this.statusLabel.textContent = "Ready - Click to Talk";
+            this.setOrbState(
+                this.isRecording ? "listening" : "ready",
+                this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk"
+            );
         };
 
         this.ws.onmessage = async (event) => {
@@ -393,6 +502,7 @@ class AuraVoiceClient {
 
         this.ws.onclose = () => {
             this.connDot.classList.remove("connected");
+            if (this.connPill) this.connPill.classList.remove("is-connected");
             this.connStatus.textContent = "Disconnected";
             this.statusLabel.textContent = "Reconnecting...";
             setTimeout(() => this.connectWebSocket(), 2000);
@@ -411,10 +521,9 @@ class AuraVoiceClient {
                 break;
 
             case "vad_activity":
-                const pct = Math.min(100, Math.round(msg.speech_prob * 100));
-                if (this.vadBar) this.vadBar.style.width = `${pct}%`;
+                this.updateVadMeter(msg.speech_prob);
                 if (msg.is_speaking && !this.isPlayingAudio) {
-                    this.statusLabel.textContent = "Listening to you...";
+                    this.setOrbState("listening", "Listening to you...");
                 }
                 break;
 
@@ -469,9 +578,10 @@ class AuraVoiceClient {
         const text = this.speechQueue.shift();
         this.isSpeakingQueueActive = true;
         this.isPlayingAudio = true;
-        this.orb.classList.add("speaking");
-        this.statusLabel.textContent =
-            this.audioMode === "speakers" ? "Aura speaking..." : "Aura speaking... (Speak to interrupt)";
+        this.setOrbState(
+            "speaking",
+            this.audioMode === "speakers" ? "Aura speaking..." : "Aura speaking... (Speak to interrupt)"
+        );
 
         if (this.audioMode === "speakers" && this.recognition && this.recognitionRunning) {
             try { this.recognition.stop(); } catch (e) {}
@@ -515,8 +625,10 @@ class AuraVoiceClient {
                     this.processSpeechQueue();
                 } else {
                     this.isPlayingAudio = false;
-                    this.orb.classList.remove("speaking");
-                    this.statusLabel.textContent = this.isRecording ? "Listening... Speak naturally" : "Ready";
+                    this.setOrbState(
+                        this.isRecording ? "listening" : "ready",
+                        this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk"
+                    );
                     if (this.isRecording) {
                         const resumeDelay = this.audioMode === "speakers" ? 350 : 0;
                         setTimeout(() => this.safeStartRecognition(), resumeDelay);
@@ -548,11 +660,7 @@ class AuraVoiceClient {
     handleBargeInInterruption(msg) {
         console.warn("⚡ AUTOMATIC BARGE-IN: User speech interrupted playback!");
         this.flushAudioPlayback();
-
-        this.orb.classList.remove("speaking");
-        this.orb.classList.add("interrupted");
-        this.statusLabel.textContent = "Interrupted! Listening to your voice...";
-        setTimeout(() => this.orb.classList.remove("interrupted"), 400);
+        this.setOrbState("interrupted", "Interrupted! Listening to your voice...");
 
         if (this.valBargeIn && msg.barge_in_count) {
             this.valBargeIn.textContent = msg.barge_in_count;
@@ -591,10 +699,7 @@ class AuraVoiceClient {
         this.unlockAudioPlayback();
         console.warn("🛑 MANUAL STOP RESPONSE clicked by user.");
         this.flushAudioPlayback();
-
-        this.orb.classList.remove("speaking");
-        this.orb.classList.add("interrupted");
-        setTimeout(() => this.orb.classList.remove("interrupted"), 400);
+        this.setOrbState("interrupted", "Response stopped. Listening...");
 
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(JSON.stringify({ type: "barge_in_interrupt" }));
@@ -605,7 +710,6 @@ class AuraVoiceClient {
             this.valBargeIn.textContent = currentCount + 1;
         }
 
-        this.statusLabel.textContent = "Response stopped. Listening...";
         if (this.isRecording) {
             this.safeStartRecognition();
         }
@@ -669,10 +773,8 @@ class AuraVoiceClient {
             this.isRecording = true;
             this.safeStartRecognition();
 
-            this.btnToggle.textContent = "Stop Microphone";
-            this.btnToggle.classList.remove("btn-primary");
-            this.btnToggle.classList.add("btn-danger");
-            this.statusLabel.textContent = "Listening... Speak naturally";
+            this.setToggleButtonRecording(true);
+            this.setOrbState("listening", "Listening... Speak naturally");
         } catch (err) {
             console.error("Microphone access error:", err);
             alert("Microphone permission denied or device not found: " + err.message);
@@ -697,10 +799,9 @@ class AuraVoiceClient {
         }
         this.isRecording = false;
         this.recognitionRunning = false;
-        this.btnToggle.textContent = "Start Microphone";
-        this.btnToggle.classList.remove("btn-danger");
-        this.btnToggle.classList.add("btn-primary");
-        this.statusLabel.textContent = "Microphone paused";
+        this.setToggleButtonRecording(false);
+        this.updateVadMeter(0);
+        this.setOrbState("ready", "Microphone paused");
     }
 
     queueAudioChunk(arrayBuffer) {
@@ -739,8 +840,7 @@ class AuraVoiceClient {
 
         this.activeSourceNodes.push(source);
         this.isPlayingAudio = true;
-        this.orb.classList.add("speaking");
-        this.statusLabel.textContent = "Aura speaking...";
+        this.setOrbState("speaking", "Aura speaking...");
 
         if (this.audioMode === "speakers" && this.recognition && this.recognitionRunning) {
             try { this.recognition.stop(); } catch (e) {}
@@ -751,8 +851,10 @@ class AuraVoiceClient {
             if (idx > -1) this.activeSourceNodes.splice(idx, 1);
             if (this.activeSourceNodes.length === 0) {
                 this.isPlayingAudio = false;
-                this.orb.classList.remove("speaking");
-                this.statusLabel.textContent = this.isRecording ? "Listening..." : "Ready";
+                this.setOrbState(
+                    this.isRecording ? "listening" : "ready",
+                    this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk"
+                );
                 if (this.isRecording && this.audioMode === "speakers") {
                     setTimeout(() => this.safeStartRecognition(), 350);
                 }
@@ -784,19 +886,31 @@ class AuraVoiceClient {
     renderUserMessage(text, isFinal) {
         if (!this.currentUserBubble) {
             const row = document.createElement("div");
-            row.className = "message-row";
+            row.className = "message-row is-user";
             row.innerHTML = `
-                <div class="message-role user">You</div>
+                <div class="message-meta">
+                    <div class="message-role user">
+                        <span class="role-dot"></span>
+                        <span>You</span>
+                    </div>
+                    <span class="message-time tabular-nums">${this.formatTimestamp()}</span>
+                </div>
                 <div class="message-bubble ${isFinal ? '' : 'partial'}"></div>
             `;
             this.chatHistory.appendChild(row);
             this.currentUserBubble = row.querySelector(".message-bubble");
+            this.currentUserTimeEl = row.querySelector(".message-time");
         }
 
         this.currentUserBubble.textContent = text;
         if (isFinal) {
             this.currentUserBubble.classList.remove("partial");
+            if (this.currentUserTimeEl) {
+                this.currentUserTimeEl.textContent = this.formatTimestamp();
+            }
             this.currentUserBubble = null;
+            this.currentUserTimeEl = null;
+            this.incrementTurnCount();
         }
         this.chatHistory.scrollTop = this.chatHistory.scrollHeight;
     }
@@ -806,17 +920,28 @@ class AuraVoiceClient {
             const row = document.createElement("div");
             row.className = "message-row";
             row.innerHTML = `
-                <div class="message-role assistant">Aura</div>
+                <div class="message-meta">
+                    <div class="message-role assistant">
+                        <span class="role-dot"></span>
+                        <span>Aura</span>
+                    </div>
+                    <span class="message-time tabular-nums">${this.formatTimestamp()}</span>
+                </div>
                 <div class="message-bubble ${isFinal ? '' : 'partial'}"></div>
             `;
             this.chatHistory.appendChild(row);
             this.currentAssistantBubble = row.querySelector(".message-bubble");
+            this.currentAssistantTimeEl = row.querySelector(".message-time");
         }
 
         this.currentAssistantBubble.textContent = text;
         if (isFinal) {
             this.currentAssistantBubble.classList.remove("partial");
+            if (this.currentAssistantTimeEl) {
+                this.currentAssistantTimeEl.textContent = this.formatTimestamp();
+            }
             this.currentAssistantBubble = null;
+            this.currentAssistantTimeEl = null;
         }
         this.chatHistory.scrollTop = this.chatHistory.scrollHeight;
     }
@@ -827,6 +952,7 @@ class AuraVoiceClient {
 
         this.unlockAudioPlayback();
         this.renderUserMessage(text, true);
+        this.setOrbState("thinking", "Thinking...");
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(JSON.stringify({ type: "text_prompt", text: text }));
         }

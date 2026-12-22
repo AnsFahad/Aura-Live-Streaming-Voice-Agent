@@ -3,146 +3,240 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Aura: Live Streaming Voice Agent</title>
-    <link rel="stylesheet" href="/static/style.css?v=20261222c">
+    <title>Aura — Low-Latency Streaming Voice Agent</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/style.css?v=20261222d">
 </head>
 <body>
-    <header>
-        <div class="brand">
-            <div class="brand-icon">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
-                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-                    <line x1="12" y1="19" x2="12" y2="22"></line>
-                </svg>
+    <div class="app-shell">
+        <!-- Top Studio Header -->
+        <header class="top-header">
+            <div class="brand">
+                <div class="brand-mark" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                        <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                        <line x1="12" y1="19" x2="12" y2="22"/>
+                    </svg>
+                </div>
+                <div class="brand-titles">
+                    <h1 class="brand-name">Aura</h1>
+                    <span class="brand-badge">Voice Agent</span>
+                </div>
             </div>
-            <div>
-                <h1>Aura <span class="tag">Voice Agent</span></h1>
-            </div>
-        </div>
 
-        <div style="display: flex; gap: 0.75rem; align-items: center;">
-            <select id="voiceSelect" class="mode-select" title="Choose Voice"></select>
-            <select id="audioModeSelect" class="mode-select" title="Audio Device Mode">
-                <option value="headphones">🎧 Headphones (Full Duplex Barge-in)</option>
-                <option value="speakers" selected>🔊 Laptop Speakers (Echo Gated)</option>
-            </select>
-            <div class="connection-pill">
-                <div id="connDot" class="dot"></div>
-                <span id="connStatus">Connecting...</span>
-            </div>
-        </div>
-    </header>
+            <div class="header-controls">
+                <div class="control-chip">
+                    <svg class="chip-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                    </svg>
+                    <select id="voiceSelect" class="voice-select" aria-label="Voice Selector">
+                        <option value="">System Default Voice (Auto)</option>
+                    </select>
+                </div>
 
-    <main>
-        <!-- Main Voice Conversation Section -->
-        <section class="agent-container">
-            <div class="visualizer-card">
-                <div class="orb-container">
-                    <div id="orb" class="orb" title="Click to start/stop talking">
-                        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
-                            <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-                            <line x1="12" y1="19" x2="12" y2="22"></line>
-                        </svg>
+                <div class="control-chip">
+                    <svg class="chip-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 18v-6a9 9 0 0 1 18 0v6"/>
+                        <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/>
+                    </svg>
+                    <select id="audioModeSelect" class="voice-select" aria-label="Audio Device Mode">
+                        <option value="headphones">Headphones (Full Duplex Barge-in)</option>
+                        <option value="speakers">Laptop Speakers (Echo Gated)</option>
+                    </select>
+                </div>
+
+                <div id="connPill" class="status-pill" role="status" aria-live="polite">
+                    <span class="dot" id="connDot"></span>
+                    <span id="connStatus">Disconnected</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- Main 3-Column Studio Command Workspace -->
+        <main class="workspace">
+            <!-- Column 1: Acoustic Stage (5 cols) -->
+            <section class="panel panel-stage" aria-label="Acoustic Stage">
+                <div class="stage-top">
+                    <div class="panel-header-row">
+                        <span class="panel-kicker">Acoustic Stage</span>
+                        <span class="stage-channel-note">Full-duplex WebSocket audio channel</span>
+                    </div>
+
+                    <!-- Live 5-State Phase Indicator -->
+                    <div id="statePills" class="state-pills" aria-label="Pipeline Phase">
+                        <span data-state="ready" class="state-pill active">Ready</span>
+                        <span data-state="listening" class="state-pill">Listening</span>
+                        <span data-state="thinking" class="state-pill">Thinking</span>
+                        <span data-state="speaking" class="state-pill">Speaking</span>
+                        <span data-state="interrupted" class="state-pill">Interrupted</span>
                     </div>
                 </div>
 
-                <div id="statusLabel" class="status-label">Initializing audio pipeline...</div>
+                <!-- Central Reactive Voice Orb -->
+                <div class="visualizer-center">
+                    <div id="orbStage" data-orb-state="ready" class="orb-shell">
+                        <div class="orb-ring" aria-hidden="true"></div>
+                        <div class="orb-ring-inner" aria-hidden="true"></div>
+                        <button type="button" class="orb-core orb" id="orb" aria-label="Toggle microphone">
+                            <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                                <line x1="12" y1="19" x2="12" y2="22"/>
+                            </svg>
+                        </button>
+                    </div>
 
-                <div class="controls-row">
-                    <button id="btnToggle" class="btn btn-primary">Start Microphone</button>
-                    <button id="btnStopResponse" class="btn btn-stop" title="Stop current response immediately">⏹ Stop Response</button>
+                    <div class="status-readout">
+                        <div class="status-label" id="statusLabel">Ready - Click to Talk</div>
+                        <p class="status-sub" id="statusSub">Barge-in detection armed on Silero VAD v5</p>
+                    </div>
                 </div>
-            </div>
 
-            <!-- Real-time Conversation Stream -->
-            <div class="conversation-card">
-                <div class="conversation-header">Real-Time Conversation Stream</div>
-                <div id="chatHistory" class="chat-history">
+                <!-- Primary Voice Transport Controls -->
+                <div class="stage-actions">
+                    <button type="button" id="btnToggle" class="btn btn-primary">
+                        <svg class="btn-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                            <line x1="12" y1="19" x2="12" y2="22"/>
+                        </svg>
+                        <span class="btn-label">Start Microphone</span>
+                    </button>
+                    <button type="button" id="btnStopResponse" class="btn btn-stop" title="Stop Aura speaking right now">
+                        <svg class="btn-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                            <rect x="5" y="5" width="14" height="14" rx="2.5"/>
+                        </svg>
+                        <span class="btn-label">Stop Response</span>
+                    </button>
+                </div>
+            </section>
+
+            <!-- Column 2: Real-Time Conversation Stream (4 cols) -->
+            <section class="panel panel-stream" aria-label="Real-Time Conversation Stream">
+                <div class="stream-header">
+                    <h2 class="panel-kicker">Real-Time Conversation Stream</h2>
+                    <span id="valTurns" class="turn-counter tabular-nums">0 turns</span>
+                </div>
+
+                <div class="chat-history scroll-clean" id="chatHistory">
                     <div class="message-row">
-                        <div class="message-role assistant">Aura</div>
-                        <div class="message-bubble">
-                            Hello! I am Aura, your low-latency voice agent. Ask me anything, or interrupt me anytime while I am talking to test barge-in handling!
+                        <div class="message-meta">
+                            <div class="message-role assistant">
+                                <span class="role-dot"></span>
+                                <span>Aura</span>
+                            </div>
+                            <span class="message-time tabular-nums">Ready</span>
+                        </div>
+                        <div class="message-bubble">Hello! I am Aura, your low-latency voice agent. Ask me anything, or interrupt me anytime while I am talking to test barge-in handling!</div>
+                    </div>
+                </div>
+
+                <div class="chat-input-bar">
+                    <input type="text" id="textInput" placeholder="Type any question or speak into your mic..." autocomplete="off" aria-label="Message input">
+                    <button type="button" id="btnSend" class="btn btn-send">Send</button>
+                </div>
+            </section>
+
+            <!-- Column 3: Structured Telemetry & Architecture Inspector Rail (3 cols) -->
+            <aside class="sidebar-rail" aria-label="Telemetry and Architecture Specs">
+                <!-- Live Telemetry Panel -->
+                <section class="panel telemetry-panel">
+                    <div class="telemetry-header">
+                        <h2 class="panel-kicker">Live Telemetry</h2>
+                        <span class="telemetry-live-tag">STREAMING</span>
+                    </div>
+
+                    <div class="metric-card metric-card-hero">
+                        <div class="metric-top-row">
+                            <span class="metric-label">Response Latency (TTFA)</span>
+                            <span class="metric-badge">Target &lt; 500ms</span>
+                        </div>
+                        <div class="metric-value metric-value-hero tabular-nums" id="valTtfa">-- ms</div>
+                    </div>
+
+                    <div class="metric-grid-2">
+                        <div class="metric-card">
+                            <div class="metric-label">Time to First Token (TTFT)</div>
+                            <div class="metric-value tabular-nums" id="valTtft">-- ms</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="metric-label">Barge-in Interrupts</div>
+                            <div class="metric-value tabular-nums" id="valBargeIn">0</div>
                         </div>
                     </div>
-                </div>
 
-                <div class="text-input-bar">
-                    <input type="text" id="textInput" placeholder="Type any question or speak into your mic..." />
-                    <button id="btnSend" class="btn btn-primary" style="padding: 0.75rem 1.25rem;">Send</button>
-                </div>
-            </div>
-        </section>
-
-        <!-- Sidebar: Latency Metrics & Architecture Overview -->
-        <aside class="sidebar">
-            <div class="metrics-panel">
-                <div class="metric-card">
-                    <div class="metric-title">Response Latency (TTFA)</div>
-                    <div id="valTtfa" class="metric-value highlight">-- ms</div>
-                    <span class="badge-target">⚡ Target &lt; 500ms</span>
-                </div>
-
-                <div class="metric-card">
-                    <div class="metric-title">Time to First Token (TTFT)</div>
-                    <div id="valTtft" class="metric-value">-- ms</div>
-                </div>
-
-                <div class="metric-card">
-                    <div class="metric-title">Barge-in Interrupts</div>
-                    <div id="valBargeIn" class="metric-value">0</div>
-                    <span style="font-size: 0.75rem; color: var(--text-muted); display:block; margin-top: 0.25rem;">
-                        Silero VAD 95% Accuracy
-                    </span>
-                </div>
-
-                <div class="metric-card">
-                    <div class="metric-title">Live VAD Speech Activity</div>
-                    <div class="vad-bar-container">
-                        <div id="vadBar" class="vad-bar"></div>
+                    <!-- 12-Segment LED VAD Speech Activity Meter -->
+                    <div class="metric-card vad-card">
+                        <div class="vad-header-row">
+                            <span class="metric-label">Live VAD Speech Activity</span>
+                            <span class="vad-percent tabular-nums" id="vadPercent">0%</span>
+                        </div>
+                        <div id="vadSegments" class="vad-segments" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Live VAD Speech Activity">
+                            <span class="vad-seg" data-zone="low"></span>
+                            <span class="vad-seg" data-zone="low"></span>
+                            <span class="vad-seg" data-zone="low"></span>
+                            <span class="vad-seg" data-zone="low"></span>
+                            <span class="vad-seg" data-zone="low"></span>
+                            <span class="vad-seg" data-zone="mid"></span>
+                            <span class="vad-seg" data-zone="mid"></span>
+                            <span class="vad-seg" data-zone="mid"></span>
+                            <span class="vad-seg" data-zone="mid"></span>
+                            <span class="vad-seg" data-zone="peak"></span>
+                            <span class="vad-seg" data-zone="peak"></span>
+                            <span class="vad-seg" data-zone="peak"></span>
+                        </div>
+                        <div class="vad-bar-compat" aria-hidden="true">
+                            <div class="vad-bar" id="vadBar"></div>
+                        </div>
                     </div>
-                </div>
-            </div>
+                </section>
 
-            <div class="architecture-card">
-                <h3>Architecture Specs</h3>
-                <div class="arch-item">
-                    <span class="arch-label">Pipeline</span>
-                    <span class="arch-val">Asyncio WebSockets</span>
-                </div>
-                <div class="arch-item">
-                    <span class="arch-label">VAD Engine</span>
-                    <span class="arch-val">Silero VAD v5 ONNX</span>
-                </div>
-                <div class="arch-item">
-                    <span class="arch-label">Speech to Text</span>
-                    <span class="arch-val">Deepgram Live ASR</span>
-                </div>
-                <div class="arch-item">
-                    <span class="arch-label">LLM Engine</span>
-                    <span id="valLlmName" class="arch-val">Llama 3 (Meta)</span>
-                </div>
-                <div class="arch-item">
-                    <span class="arch-label">Text to Speech</span>
-                    <span class="arch-val">Cartesia AI Sonic</span>
-                </div>
-                <div class="arch-item">
-                    <span class="arch-label">Buffering</span>
-                    <span class="arch-val">Sentence Boundary</span>
-                </div>
-                <div class="arch-item">
-                    <span class="arch-label">Concurrency</span>
-                    <span class="arch-val">100 Sessions</span>
-                </div>
-                <div class="arch-item">
-                    <span class="arch-label">Active Mode</span>
-                    <span id="valMode" class="arch-val">Detecting...</span>
-                </div>
-            </div>
-        </aside>
-    </main>
+                <!-- Architecture Specs Panel -->
+                <section class="panel specs-panel">
+                    <h3 class="panel-kicker specs-title">Architecture Specs</h3>
+                    <dl class="specs-list">
+                        <div class="spec-item">
+                            <dt>Pipeline</dt>
+                            <dd>Asyncio WebSockets</dd>
+                        </div>
+                        <div class="spec-item">
+                            <dt>VAD Engine</dt>
+                            <dd>Silero VAD v5 ONNX</dd>
+                        </div>
+                        <div class="spec-item">
+                            <dt>Speech to Text</dt>
+                            <dd>Deepgram Live ASR</dd>
+                        </div>
+                        <div class="spec-item">
+                            <dt>LLM Engine</dt>
+                            <dd id="valLlmName">Llama 3 (Meta)</dd>
+                        </div>
+                        <div class="spec-item">
+                            <dt>Text to Speech</dt>
+                            <dd>Cartesia AI Sonic</dd>
+                        </div>
+                        <div class="spec-item">
+                            <dt>Buffering</dt>
+                            <dd>Sentence Boundary</dd>
+                        </div>
+                        <div class="spec-item">
+                            <dt>Concurrency</dt>
+                            <dd class="tabular-nums">100 Sessions</dd>
+                        </div>
+                        <div class="spec-item">
+                            <dt>Active Mode</dt>
+                            <dd class="spec-mode" id="valMode">Simulation</dd>
+                        </div>
+                    </dl>
+                </section>
+            </aside>
+        </main>
+    </div>
 
-    <script src="/static/app.js?v=20261222c"></script>
+    <script src="/static/app.js?v=20261222d"></script>
 </body>
 </html>
