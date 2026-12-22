@@ -1,0 +1,15 @@
+# Exclude local secrets, VCS, caches, and docs from container build context
+.env
+.git/
+.gitignore
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+*.log
+tests/
+scripts/
+PROJECT_INTERVIEW_MASTER_GUIDE.md
+README.md

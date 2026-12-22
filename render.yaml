@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: aura-voice-agent
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: CARTESIA_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: qwen/qwen3.8-27b
+      - key: MAX_CONCURRENT_SESSIONS
+        value: "100"
+      - key: FORCE_MOCK
+        value: "false"
