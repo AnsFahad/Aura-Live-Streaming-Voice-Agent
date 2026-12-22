@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/style.css?v=20261222d">
+    <link rel="stylesheet" href="/static/style.css?v=20261222e">
 </head>
 <body>
     <div class="app-shell">
@@ -237,6 +237,19 @@
         </main>
     </div>
 
-    <script src="/static/app.js?v=20261222d"></script>
+    <!-- Expandable Diagram Viewer Modal -->
+    <div id="diagramModal" class="diagram-modal" role="dialog" aria-modal="true" aria-labelledby="diagramModalTitle" hidden>
+        <div class="diagram-modal-backdrop" id="diagramModalBackdrop"></div>
+        <div class="diagram-modal-dialog">
+            <div class="diagram-modal-header">
+                <span id="diagramModalTitle" class="panel-kicker">Diagram View</span>
+                <button type="button" id="btnCloseDiagramModal" class="diagram-action-btn" aria-label="Close diagram viewer">Close</button>
+            </div>
+            <div id="diagramModalBody" class="diagram-modal-body scroll-clean"></div>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+    <script src="/static/app.js?v=20261222e"></script>
 </body>
 </html>

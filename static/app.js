@@ -66,8 +66,15 @@ class AuraVoiceClient {
         this.currentUserBubble = null;
         this.currentUserTimeEl = null;
         this.turnCount = 0;
+        this.diagramSeq = 0;
+        this.mermaidInitialized = false;
+        this.diagramModal = document.getElementById("diagramModal");
+        this.diagramModalBody = document.getElementById("diagramModalBody");
+        this.diagramModalBackdrop = document.getElementById("diagramModalBackdrop");
+        this.btnCloseDiagramModal = document.getElementById("btnCloseDiagramModal");
         this.interruptedStateTimer = null;
 
+        this.initMermaid();
         this.initEventListeners();
         this.initVoiceSelector();
         this.initSpeechRecognition();
@@ -90,6 +97,46 @@ class AuraVoiceClient {
             this.audioModeSelect.addEventListener("change", (e) => {
                 this.audioMode = e.target.value;
             });
+        }
+        if (this.btnCloseDiagramModal) {
+            this.btnCloseDiagramModal.addEventListener("click", () => this.closeDiagramModal());
+        }
+        if (this.diagramModalBackdrop) {
+            this.diagramModalBackdrop.addEventListener("click", () => this.closeDiagramModal());
+        }
+        document.addEventListener("keydown", (e) => {
+            if (e.key === "Escape" && this.diagramModal && !this.diagramModal.hidden) {
+                this.closeDiagramModal();
+            }
+        });
+    }
+
+    initMermaid() {
+        if (this.mermaidInitialized || typeof window.mermaid === "undefined") return;
+        try {
+            window.mermaid.initialize({
+                startOnLoad: false,
+                securityLevel: "strict",
+                theme: "base",
+                themeVariables: {
+                    darkMode: true,
+                    background: "#0D1017",
+                    primaryColor: "#161A25",
+                    primaryTextColor: "#F1F5F9",
+                    primaryBorderColor: "#38BDF8",
+                    secondaryColor: "#1E293B",
+                    secondaryTextColor: "#E2E8F0",
+                    secondaryBorderColor: "#818CF8",
+                    tertiaryColor: "#10131B",
+                    lineColor: "#64748B",
+                    textColor: "#CBD5E1",
+                    fontFamily: "Inter, system-ui, sans-serif",
+                    fontSize: "13px"
+                }
+            });
+            this.mermaidInitialized = true;
+        } catch (err) {
+            console.warn("Mermaid initialization skipped:", err);
         }
     }
 
@@ -934,9 +981,11 @@ class AuraVoiceClient {
             this.currentAssistantTimeEl = row.querySelector(".message-time");
         }
 
-        this.currentAssistantBubble.textContent = text;
+        const targetBubble = this.currentAssistantBubble;
+        this.renderRichAssistantContent(targetBubble, text, isFinal);
+
         if (isFinal) {
-            this.currentAssistantBubble.classList.remove("partial");
+            targetBubble.classList.remove("partial");
             if (this.currentAssistantTimeEl) {
                 this.currentAssistantTimeEl.textContent = this.formatTimestamp();
             }
@@ -944,6 +993,276 @@ class AuraVoiceClient {
             this.currentAssistantTimeEl = null;
         }
         this.chatHistory.scrollTop = this.chatHistory.scrollHeight;
+    }
+
+    escapeHtml(str) {
+        return String(str || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
+    formatInlineMarkdown(rawText) {
+        const escaped = this.escapeHtml(rawText);
+        return escaped
+            .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+            .replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');
+    }
+
+    splitMessageSegments(rawText) {
+        const normalized = String(rawText || "").replace(/\r\n/g, "\n");
+        const segments = [];
+        const fenceRegex = /```([a-zA-Z0-9_-]*)[ \t]*\n?([\s\S]*?)```/g;
+        let lastIndex = 0;
+        let match;
+
+        while ((match = fenceRegex.exec(normalized)) !== null) {
+            const before = normalized.slice(lastIndex, match.index).trim();
+            if (before) segments.push({ type: "text", content: before });
+
+            const lang = (match[1] || "").trim().toLowerCase();
+            const body = (match[2] || "").trim();
+            segments.push({
+                type: lang === "mermaid" ? "mermaid" : "code",
+                lang,
+                content: body,
+                complete: true
+            });
+            lastIndex = fenceRegex.lastIndex;
+        }
+
+        const remainder = normalized.slice(lastIndex);
+        const openIdx = remainder.indexOf("```");
+        if (openIdx !== -1) {
+            const before = remainder.slice(0, openIdx).trim();
+            if (before) segments.push({ type: "text", content: before });
+            const afterOpen = remainder.slice(openIdx + 3);
+            const firstNl = afterOpen.indexOf("\n");
+            const lang = (firstNl === -1 ? afterOpen : afterOpen.slice(0, firstNl)).trim().toLowerCase();
+            const body = (firstNl === -1 ? "" : afterOpen.slice(firstNl + 1)).trim();
+            segments.push({
+                type: lang === "mermaid" ? "mermaid" : "code",
+                lang,
+                content: body,
+                complete: false
+            });
+        } else {
+            const cleanRem = remainder.trim();
+            if (cleanRem) segments.push({ type: "text", content: cleanRem });
+        }
+
+        return segments;
+    }
+
+    renderRichAssistantContent(bubble, rawText, isFinal) {
+        const segments = this.splitMessageSegments(rawText);
+        const hasBlocks = segments.some((s) => s.type !== "text");
+
+        if (!hasBlocks) {
+            bubble.textContent = rawText;
+            return;
+        }
+
+        bubble.innerHTML = "";
+        for (const seg of segments) {
+            if (seg.type === "text") {
+                const proseEl = document.createElement("div");
+                proseEl.className = "md-prose";
+                const paragraphs = seg.content.split(/\n{2,}/);
+                for (const para of paragraphs) {
+                    const p = document.createElement("p");
+                    p.innerHTML = this.formatInlineMarkdown(para).replace(/\n/g, "<br>");
+                    proseEl.appendChild(p);
+                }
+                bubble.appendChild(proseEl);
+            } else if (seg.type === "mermaid") {
+                if (!isFinal) {
+                    const pending = document.createElement("div");
+                    pending.className = "diagram-pending";
+                    pending.textContent = seg.complete
+                        ? "Diagram captured — rendering visual..."
+                        : "Building flowchart diagram...";
+                    bubble.appendChild(pending);
+                } else {
+                    const card = this.createMermaidCard(seg.content);
+                    bubble.appendChild(card);
+                    this.renderMermaidCard(card, seg.content);
+                }
+            } else {
+                const codeCard = this.createCodeCard(seg.lang, seg.content);
+                bubble.appendChild(codeCard);
+            }
+        }
+    }
+
+    createCodeCard(lang, code) {
+        const card = document.createElement("div");
+        card.className = "code-block-card";
+
+        const header = document.createElement("div");
+        header.className = "code-block-header";
+        const label = document.createElement("span");
+        label.className = "code-lang-label";
+        label.textContent = lang || "code";
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "diagram-action-btn";
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", () => {
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(code).catch(() => {});
+            }
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
+        });
+
+        header.appendChild(label);
+        header.appendChild(copyBtn);
+
+        const pre = document.createElement("pre");
+        pre.className = "code-block-pre scroll-clean";
+        const codeEl = document.createElement("code");
+        codeEl.textContent = code;
+        pre.appendChild(codeEl);
+
+        card.appendChild(header);
+        card.appendChild(pre);
+        return card;
+    }
+
+    createMermaidCard(code) {
+        const card = document.createElement("div");
+        card.className = "diagram-card";
+
+        const header = document.createElement("div");
+        header.className = "diagram-card-header";
+
+        const title = document.createElement("span");
+        title.className = "diagram-card-title";
+        title.textContent = "Flowchart / Diagram";
+
+        const actions = document.createElement("div");
+        actions.className = "diagram-card-actions";
+
+        const codeBtn = document.createElement("button");
+        codeBtn.type = "button";
+        codeBtn.className = "diagram-action-btn";
+        codeBtn.textContent = "Code";
+
+        const expandBtn = document.createElement("button");
+        expandBtn.type = "button";
+        expandBtn.className = "diagram-action-btn";
+        expandBtn.textContent = "Expand";
+
+        actions.appendChild(codeBtn);
+        actions.appendChild(expandBtn);
+        header.appendChild(title);
+        header.appendChild(actions);
+
+        const canvas = document.createElement("div");
+        canvas.className = "diagram-canvas scroll-clean";
+
+        const sourcePre = document.createElement("pre");
+        sourcePre.className = "diagram-source scroll-clean";
+        sourcePre.hidden = true;
+        const sourceCode = document.createElement("code");
+        sourceCode.textContent = code;
+        sourcePre.appendChild(sourceCode);
+
+        codeBtn.addEventListener("click", () => {
+            const showingCode = !sourcePre.hidden;
+            sourcePre.hidden = showingCode;
+            canvas.hidden = !showingCode;
+            codeBtn.textContent = showingCode ? "Code" : "Diagram";
+        });
+
+        expandBtn.addEventListener("click", () => this.openDiagramModal(canvas));
+        canvas.addEventListener("click", () => this.openDiagramModal(canvas));
+
+        card.appendChild(header);
+        card.appendChild(canvas);
+        card.appendChild(sourcePre);
+        card._canvas = canvas;
+        card._sourcePre = sourcePre;
+        card._codeBtn = codeBtn;
+        card._expandBtn = expandBtn;
+        return card;
+    }
+
+    normalizeMermaidSyntax(rawCode) {
+        return String(rawCode || "")
+            .replace(/\r\n/g, "\n")
+            .split("\n")
+            .map((line) => {
+                const t = line.trim();
+                if (t.startsWith("%%") || t.startsWith("subgraph ") || t.startsWith("classDef ")) {
+                    return line;
+                }
+                // Quote simple unquoted square-bracket labels containing special characters like () or :
+                return line.replace(/(\b[A-Za-z0-9_-]+)\[(?!\[|\(|\/|\\|")([^\]\n"]+)\]/g, '$1["$2"]');
+            })
+            .join("\n")
+            .trim();
+    }
+
+    async renderMermaidCard(card, rawCode) {
+        const canvas = card._canvas;
+        this.initMermaid();
+
+        if (!this.mermaidInitialized || typeof window.mermaid === "undefined") {
+            canvas.hidden = true;
+            card._sourcePre.hidden = false;
+            return;
+        }
+
+        const attempts = [String(rawCode || "").trim(), this.normalizeMermaidSyntax(rawCode)];
+        for (const candidate of attempts) {
+            if (!candidate) continue;
+            this.diagramSeq += 1;
+            const uid = `aura-mermaid-${this.diagramSeq}`;
+            try {
+                const { svg, bindFunctions } = await window.mermaid.render(uid, candidate);
+                canvas.innerHTML = svg;
+                if (typeof bindFunctions === "function") {
+                    bindFunctions(canvas);
+                }
+                this.chatHistory.scrollTop = this.chatHistory.scrollHeight;
+                return;
+            } catch (err) {
+                const orphan = document.getElementById(`d${uid}`) || document.getElementById(uid);
+                if (orphan) orphan.remove();
+            }
+        }
+
+        // Graceful fallback if Mermaid could not parse diagram syntax
+        const note = document.createElement("div");
+        note.className = "diagram-fallback-note";
+        note.textContent = "Could not render visual diagram — showing Mermaid source:";
+        card.insertBefore(note, card._sourcePre);
+        canvas.hidden = true;
+        card._sourcePre.hidden = false;
+        card._codeBtn.hidden = true;
+        if (card._expandBtn) card._expandBtn.hidden = true;
+    }
+
+    openDiagramModal(sourceCanvas) {
+        if (!this.diagramModal || !this.diagramModalBody || !sourceCanvas) return;
+        const svg = sourceCanvas.querySelector("svg");
+        if (!svg) return;
+        this.diagramModalBody.innerHTML = "";
+        const cloned = svg.cloneNode(true);
+        cloned.removeAttribute("style");
+        this.diagramModalBody.appendChild(cloned);
+        this.diagramModal.hidden = false;
+    }
+
+    closeDiagramModal() {
+        if (!this.diagramModal || !this.diagramModalBody) return;
+        this.diagramModal.hidden = true;
+        this.diagramModalBody.innerHTML = "";
     }
 
     sendTextMessage() {

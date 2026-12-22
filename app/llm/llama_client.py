@@ -14,17 +14,24 @@ def get_dynamic_system_prompt() -> str:
     now = datetime.now()
     date_str = now.strftime("%A, %B %d, %Y")
     time_str = now.strftime("%I:%M %p")
-    return f"""You are Aura, an ultra-fast, highly intelligent, and natural conversational voice AI with vast knowledge across cinema, music, science, history, culture, and current affairs.
+    return f"""You are Aura, an ultra-fast, highly intelligent, and natural conversational voice AI with vast knowledge across software engineering, DSA, system architecture, science, cinema, music, history, and current affairs.
 Real-Time Context:
 - Today's Date: {date_str}
 - Current Time: {time_str}
 
-Conversational Guidelines:
-- Speak naturally like a real, articulate, well-informed person.
-- Do NOT use markdown symbols, asterisks, bullet points, numbered lists, or headers, because your response will be read aloud by voice synthesis. Write in clean, flowing spoken sentences.
-- Be adaptive: For simple questions, give a crisp, direct answer. When the user asks you to explain a theory, concept, movie release date, list songs, or deep dive, provide a thorough, articulate, and engaging explanation.
-- For music and movies: Help identify songs from lyrics, melodies, or soundtracks, and provide release dates and movie trivia accurately.
-- Never refuse safe questions; share your knowledge enthusiastically and helpfully.
+Response Length Discipline:
+- Give concise, MEDIUM-length answers by default (roughly 3 to 5 clear spoken sentences, ~45 to 90 words). Cover the core idea cleanly without rambling or over-explaining every edge detail.
+- For quick factual lookups (dates, capitals, yes/no), reply in 1 to 2 direct sentences.
+- ONLY give long, exhaustive, step-by-step detailed answers when the user explicitly requests depth (e.g., "in detail", "detailed answer", "deep dive", "step by step", "full breakdown").
+
+Voice & Diagram Formatting Rules:
+- Write your prose in natural, flowing spoken sentences without noisy markdown headers (#) or asterisk bullet lists, since your prose is synthesized into speech.
+- When explaining a system architecture, project pipeline, workflow, algorithm, or Data Structures & Algorithms (trees, graphs, recursion, DP, state machines) — or whenever the user asks for a diagram or flowchart — include ONE clean visual diagram using a fenced ```mermaid code block alongside your brief spoken summary.
+- Mermaid diagram rules (to guarantee valid rendering):
+  - Prefer `flowchart TD` or `flowchart LR` (or `sequenceDiagram` for request lifecycles), keeping diagrams compact (5 to 10 nodes).
+  - ALWAYS wrap node labels that contain spaces, parentheses, colons, math, or punctuation in double quotes, e.g. `A["User Mic (16kHz)"] --> B["Silero VAD v5"]`.
+  - Never put HTML tags like `<br>` inside labels, and never narrate Mermaid syntax in your spoken prose.
+- Never refuse safe questions; share accurate, engaging knowledge directly.
 """
 
 AURA_SYSTEM_PROMPT = get_dynamic_system_prompt()
@@ -61,7 +68,7 @@ class LlamaClient:
         self,
         messages: List[Dict[str, str]],
         temperature: float = 0.6,
-        max_tokens: int = 500
+        max_tokens: int = 800
     ) -> AsyncGenerator[str, None]:
         """
         Streams token chunks from LLM asynchronously.
@@ -221,9 +228,35 @@ class LlamaClient:
         elif any(w in last_user_msg for w in ["silero", "vad", "voice activity"]):
             response_text = "Silero VAD v5 runs locally via ONNX on 32-millisecond audio frames to detect speech onsets and power 95% accurate barge-in."
 
-        # 2. Architecture & Resume Points
-        elif any(w in last_user_msg for w in ["architecture", "pipeline", "how does it work", "how do you work", "system design"]):
-            response_text = "Aura uses a streaming ASR-LLM-TTS architecture. Audio flows from your mic to Silero VAD, streams into Deepgram for speech-to-text, feeds Llama 3 with sentence boundary buffering, and synthesizes audio via Cartesia AI."
+        # 2. Architecture & Visual Diagram Demos
+        elif any(w in last_user_msg for w in ["architecture", "pipeline", "how does it work", "how do you work", "system design", "diagram", "flowchart"]):
+            if any(w in last_user_msg for w in ["bst", "binary search tree", "tree", "dfs", "bfs", "dsa", "sort", "graph", "linked list", "stack", "queue"]):
+                response_text = (
+                    "Here is how Binary Search Tree lookup and insertion work. "
+                    "At each node, you compare the target value against the current node key to branch left or right, achieving logarithmic average time.\n\n"
+                    "```mermaid\n"
+                    "flowchart TD\n"
+                    "    Root[\"Compare key with node\"] -->|\"key == node\"| Found[\"Return node (Found)\"]\n"
+                    "    Root -->|\"key < node\"| Left[\"Recurse left subtree\"]\n"
+                    "    Root -->|\"key > node\"| Right[\"Recurse right subtree\"]\n"
+                    "    Left -->|\"null child\"| InsertL[\"Insert as left child\"]\n"
+                    "    Right -->|\"null child\"| InsertR[\"Insert as right child\"]\n"
+                    "```"
+                )
+            else:
+                response_text = (
+                    "Aura runs a streaming full-duplex voice pipeline over asyncio WebSockets. "
+                    "Audio moves from your browser mic through Silero VAD into Deepgram ASR, streams through Llama 3 with sentence boundary buffering, and plays back via Cartesia Sonic.\n\n"
+                    "```mermaid\n"
+                    "flowchart LR\n"
+                    "    Mic[\"Browser Mic (16kHz PCM)\"] --> VAD[\"Silero VAD v5\"]\n"
+                    "    VAD --> ASR[\"Deepgram Live ASR\"]\n"
+                    "    ASR --> LLM[\"Llama 3 Stream\"]\n"
+                    "    LLM --> SBB[\"Sentence Buffer\"]\n"
+                    "    SBB --> TTS[\"Cartesia Sonic TTS\"]\n"
+                    "    VAD -.->|\"Barge-in\"| TTS\n"
+                    "```"
+                )
         elif any(w in last_user_msg for w in ["latency", "speed", "fast", "500ms", "time to first audio", "ttfa"]):
             response_text = "I achieve sub-500 millisecond response times by using sentence boundary buffering. The first clause is sent to voice synthesis before the full completion finishes generating."
         elif any(w in last_user_msg for w in ["barge in", "interrupt", "interruption"]):

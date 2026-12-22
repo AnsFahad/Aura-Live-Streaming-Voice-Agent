@@ -60,3 +60,27 @@ def test_sentence_boundary_buffering_clause_threshold():
 
     assert len(all_chunks) >= 2
     assert "This is a long clause," in all_chunks[0]
+
+
+def test_sentence_boundary_buffering_skips_mermaid_blocks():
+    sbb = SentenceBoundaryBuffer()
+
+    stream = [
+        "Here is how ",
+        "a BST works.\n\n``",
+        "`mermaid\nflowchart TD\n",
+        "A[\"Root (10)\"] --> B[\"Left (5)\"]\n",
+        "B --> C[\"Done.\"]\n``",
+        "`\n\nSearch takes logarithmic average time."
+    ]
+    all_chunks = []
+    for t in stream:
+        all_chunks.extend(sbb.process_token(t))
+    all_chunks.extend(sbb.flush())
+
+    joined = " ".join(all_chunks)
+    assert "Here is how a BST works." in joined
+    assert "Search takes logarithmic average time." in joined
+    assert "flowchart" not in joined
+    assert "mermaid" not in joined
+    assert "Root (10)" not in joined

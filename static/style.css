@@ -637,6 +637,198 @@ html, body {
     font-style: italic;
 }
 
+/* Structured Prose, Code Blocks & Mermaid Diagrams inside Chat */
+.md-prose p {
+    margin: 0;
+}
+
+.md-prose p + p {
+    margin-top: 0.45rem;
+}
+
+.inline-code {
+    font-family: var(--font-mono);
+    font-size: 0.78em;
+    background-color: var(--bg-inset);
+    border: 1px solid var(--border-subtle);
+    color: var(--accent-sky);
+    padding: 0.08rem 0.35rem;
+    border-radius: 5px;
+}
+
+.diagram-card,
+.code-block-card {
+    margin-top: 0.55rem;
+    background-color: var(--bg-inset);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    overflow: hidden;
+}
+
+.diagram-card-header,
+.code-block-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.4rem 0.65rem;
+    background-color: rgba(22, 26, 37, 0.75);
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.diagram-card-title,
+.code-lang-label {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent-sky);
+}
+
+.code-lang-label {
+    color: var(--text-dim);
+}
+
+.diagram-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.diagram-action-btn {
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    border-radius: 6px;
+    padding: 0.16rem 0.48rem;
+    font-family: var(--font-sans);
+    font-size: 0.68rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.diagram-action-btn:hover {
+    border-color: var(--accent-sky);
+    color: var(--text-primary);
+}
+
+.diagram-canvas {
+    padding: 0.65rem;
+    overflow-x: auto;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 76px;
+}
+
+.diagram-canvas[hidden],
+.diagram-source[hidden],
+.diagram-action-btn[hidden] {
+    display: none;
+}
+
+.diagram-canvas svg {
+    max-width: 100%;
+    height: auto;
+    display: block;
+    cursor: zoom-in;
+}
+
+.diagram-source,
+.code-block-pre {
+    margin: 0;
+    padding: 0.65rem 0.75rem;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    line-height: 1.45;
+    color: var(--text-muted);
+    overflow-x: auto;
+    white-space: pre;
+}
+
+.diagram-pending {
+    margin-top: 0.55rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.45rem 0.7rem;
+    border-radius: 9px;
+    background-color: rgba(56, 189, 248, 0.08);
+    border: 1px dashed rgba(56, 189, 248, 0.35);
+    color: var(--accent-sky);
+    font-size: 0.75rem;
+    font-weight: 500;
+}
+
+.diagram-fallback-note {
+    padding: 0.35rem 0.75rem 0;
+    font-size: 0.68rem;
+    color: var(--accent-amber);
+}
+
+/* Full-screen Expandable Diagram Modal */
+.diagram-modal[hidden] {
+    display: none;
+}
+
+.diagram-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.25rem;
+}
+
+.diagram-modal-backdrop {
+    position: absolute;
+    inset: 0;
+    background-color: rgba(9, 11, 16, 0.84);
+    backdrop-filter: blur(4px);
+}
+
+.diagram-modal-dialog {
+    position: relative;
+    z-index: 1;
+    width: min(1100px, 94vw);
+    max-height: 88vh;
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+}
+
+.diagram-modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.75rem 1rem;
+    border-bottom: 1px solid var(--border-subtle);
+    background-color: var(--bg-elevated);
+}
+
+.diagram-modal-body {
+    padding: 1.25rem;
+    overflow: auto;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    background-color: var(--bg-inset);
+}
+
+.diagram-modal-body svg {
+    width: 100%;
+    max-width: 100%;
+    max-height: 74vh;
+    height: auto;
+}
+
 .chat-input-bar {
     padding-top: 0.75rem;
     border-top: 1px solid var(--border-subtle);

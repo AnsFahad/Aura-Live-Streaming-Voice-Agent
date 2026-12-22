@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import List, Dict, Optional
 from fastapi import WebSocket
@@ -257,9 +258,20 @@ class SessionContext:
             if self.pipeline_task is asyncio.current_task():
                 self.assistant_is_speaking = False
 
+    @staticmethod
+    def _clean_for_tts(sentence: str) -> str:
+        """Strips inline markdown formatting so TTS reads clean natural prose."""
+        cleaned = re.sub(r"[*_`~#>]+", "", sentence)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return cleaned
+
     async def _synthesize_and_stream_audio(self, sentence: str, is_last: bool, start_time: float):
         """Streams a sentence chunk through Cartesia TTS or speaks via natural voice."""
-        logger.debug(f"Synthesizing sentence chunk: '{sentence}'")
+        spoken_text = self._clean_for_tts(sentence)
+        if not spoken_text:
+            return
+
+        logger.debug(f"Synthesizing sentence chunk: '{spoken_text}'")
         
         # Check Time-To-First-Audio (TTFA)
         if not self.first_audio_timestamp:
@@ -275,13 +287,13 @@ class SessionContext:
             # Deliver sentence chunk to client immediately for instant browser voice playback
             await self._send_control({
                 "type": "speak_sentence",
-                "text": sentence,
+                "text": spoken_text,
                 "is_last": is_last
             })
             return
 
         bytes_sent = 0
-        async for audio_chunk in self.tts.stream_speech(sentence, is_last_chunk=is_last):
+        async for audio_chunk in self.tts.stream_speech(spoken_text, is_last_chunk=is_last):
             if audio_chunk:
                 bytes_sent += len(audio_chunk)
                 await self.client_ws.send_bytes(audio_chunk)
@@ -291,7 +303,7 @@ class SessionContext:
             logger.warning("Cartesia yielded 0 audio bytes; falling back to browser speak_sentence.")
             await self._send_control({
                 "type": "speak_sentence",
-                "text": sentence,
+                "text": spoken_text,
                 "is_last": is_last
             })
 
