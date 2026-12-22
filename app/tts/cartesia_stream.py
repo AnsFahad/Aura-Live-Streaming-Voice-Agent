@@ -91,7 +91,16 @@ class CartesiaStreamingTTS:
                     if self.is_mock or not self.ws:
                         return
 
-                await self.ws.send(json.dumps(payload))
+                try:
+                    await self.ws.send(json.dumps(payload))
+                except websockets.exceptions.ConnectionClosed:
+                    logger.info("Cartesia WebSocket closed between turns; reconnecting...")
+                    self.ws = None
+                    await self.connect()
+                    if self.is_mock or not self.ws:
+                        return
+                    await self.ws.send(json.dumps(payload))
+
                 yielded_audio = False
                 retry_next_model = False
 
@@ -102,6 +111,11 @@ class CartesiaStreamingTTS:
                         yield msg
                     elif isinstance(msg, str):
                         data = json.loads(msg)
+                        msg_ctx = data.get("context_id")
+                        if msg_ctx and msg_ctx != req_context_id:
+                            # Discard stale frames belonging to an earlier interrupted chunk
+                            continue
+
                         if data.get("type") == "chunk":
                             b64_audio = data.get("data", "")
                             if b64_audio:
@@ -123,7 +137,7 @@ class CartesiaStreamingTTS:
                 if yielded_audio:
                     self.model_id = model_candidate
                     return
-                # No error retry needed, or fatal Cartesia error -> fall back cleanly
+                # Fatal Cartesia error or empty response -> fall back cleanly
                 self.is_mock = True
                 return
 
@@ -135,6 +149,13 @@ class CartesiaStreamingTTS:
                     except Exception:
                         pass
                 raise
+            except websockets.exceptions.ConnectionClosed as e:
+                logger.warning(f"Cartesia WS closed mid-stream ({model_candidate}): {e}; resetting socket.")
+                self.ws = None
+                if not yielded_audio:
+                    # Retry once with fresh connection before falling back to browser TTS
+                    continue
+                return
             except Exception as e:
                 logger.error(f"Error in Cartesia TTS stream ({model_candidate}): {e}. Falling back to browser TTS.")
                 self.ws = None

@@ -53,9 +53,13 @@ class SessionContext:
         self.first_token_timestamp: float = 0.0
         self.first_audio_timestamp: float = 0.0
 
-        # Metrics
+        # Metrics & turn deduplication
         self.barge_in_count: int = 0
         self.total_turns: int = 0
+        self._last_vad_emit_ts: float = 0.0
+        self._last_vad_active: bool = False
+        self._last_dispatched_text: str = ""
+        self._last_dispatched_ts: float = 0.0
 
     async def start(self):
         """Initializes ASR and TTS connections and starts background listener tasks."""
@@ -82,13 +86,17 @@ class SessionContext:
         # 3. Stream audio frame to ASR
         await self.asr.send_audio(pcm_bytes)
 
-        # 4. Notify client of VAD speech probability for visualizer
+        # 4. Notify client of VAD speech probability for visualizer (throttled to reduce WS jitter)
         if prob is not None:
-            await self._send_control({
-                "type": "vad_activity",
-                "speech_prob": round(prob, 3),
-                "is_speaking": self.vad.is_speech_active
-            })
+            now_m = time.monotonic()
+            if self.vad.is_speech_active != self._last_vad_active or (now_m - self._last_vad_emit_ts) >= 0.08:
+                self._last_vad_emit_ts = now_m
+                self._last_vad_active = self.vad.is_speech_active
+                await self._send_control({
+                    "type": "vad_activity",
+                    "speech_prob": round(prob, 3),
+                    "is_speaking": self.vad.is_speech_active
+                })
 
         # 5. Turn completion detected by VAD (fallback if ASR endpointing is delayed)
         if turn_completed and self.current_user_transcript.strip():
@@ -137,11 +145,28 @@ class SessionContext:
         except Exception as e:
             logger.error(f"Error in ASR listener for session {self.session_id}: {e}")
 
+    def is_duplicate_turn(self, user_text: str) -> bool:
+        clean_text = (user_text or "").strip()
+        if not clean_text:
+            return True
+        return clean_text == self._last_dispatched_text and (time.monotonic() - self._last_dispatched_ts) < 2.5
+
     def _schedule_pipeline(self, user_text: str):
         """Cancels any stale pipeline task and schedules a new generation turn."""
+        clean_text = user_text.strip()
+        if not clean_text:
+            return
+
+        if self.is_duplicate_turn(clean_text):
+            logger.debug(f"Skipping duplicate turn dispatch for: '{clean_text}'")
+            return
+
+        self._last_dispatched_text = clean_text
+        self._last_dispatched_ts = time.monotonic()
+
         if self.pipeline_task and not self.pipeline_task.done():
             self.pipeline_task.cancel()
-        self.pipeline_task = asyncio.create_task(self._run_generation_pipeline(user_text))
+        self.pipeline_task = asyncio.create_task(self._run_generation_pipeline(clean_text))
 
     async def _run_generation_pipeline(self, user_text: str):
         """
@@ -201,13 +226,26 @@ class SessionContext:
                 is_last = (i == len(remaining_sentences) - 1)
                 await self._synthesize_and_stream_audio(rem_sentence, is_last=is_last, start_time=start_time)
 
-            # Finalize assistant turn in history
-            self.conversation_history.append({"role": "assistant", "content": full_assistant_reply.strip()})
-            await self._send_control({
-                "type": "assistant_transcript",
-                "text": full_assistant_reply.strip(),
-                "is_final": True
-            })
+            # Finalize assistant turn in history only if non-empty reply was produced
+            final_reply = full_assistant_reply.strip()
+            if final_reply:
+                self.conversation_history.append({"role": "assistant", "content": final_reply})
+                await self._send_control({
+                    "type": "assistant_transcript",
+                    "text": final_reply,
+                    "is_final": True
+                })
+            else:
+                # Roll back dangling user prompt if model yielded nothing
+                if self.conversation_history and self.conversation_history[-1].get("role") == "user":
+                    self.conversation_history.pop()
+                fallback_msg = "Sorry, I didn't catch a clear response from my model. Please try asking again."
+                await self._send_control({
+                    "type": "assistant_transcript",
+                    "text": fallback_msg,
+                    "is_final": True
+                })
+                await self._synthesize_and_stream_audio(fallback_msg, is_last=True, start_time=start_time)
 
         except asyncio.CancelledError:
             logger.info("Pipeline cancelled mid-generation by barge-in.")

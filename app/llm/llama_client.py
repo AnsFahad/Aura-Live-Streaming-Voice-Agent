@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import re
-from typing import AsyncGenerator, List, Dict
+from typing import AsyncGenerator, List, Dict, Optional
 import httpx
 from app.config import settings
 
@@ -31,9 +31,12 @@ AURA_SYSTEM_PROMPT = get_dynamic_system_prompt()
 
 class LlamaClient:
     """
-    Streaming Llama 3 Client.
-    Supports Groq API, OpenAI-compatible streaming endpoints, or built-in offline simulation.
+    Streaming LLM Client (Groq / OpenAI-compatible SSE endpoints + offline simulation).
+    Uses a shared httpx.AsyncClient connection pool to eliminate per-turn TLS latency
+    and falls back across models on 404/429/5xx errors so long sessions never stall.
     """
+    _shared_http_client: Optional[httpx.AsyncClient] = None
+
     def __init__(self):
         self.api_key = settings.GROQ_API_KEY
         self.api_base = settings.LLM_API_BASE
@@ -44,6 +47,15 @@ class LlamaClient:
             logger.info("LlamaClient initialized in MOCK / OFFLINE simulation mode.")
         else:
             logger.info(f"LlamaClient initialized using model {self.model} via {self.api_base}")
+
+    @classmethod
+    def _get_http_client(cls) -> httpx.AsyncClient:
+        if cls._shared_http_client is None or cls._shared_http_client.is_closed:
+            cls._shared_http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(20.0, connect=8.0),
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=50)
+            )
+        return cls._shared_http_client
 
     async def stream_chat(
         self,
@@ -67,12 +79,22 @@ class LlamaClient:
 
         payload_messages = [{"role": "system", "content": get_dynamic_system_prompt()}]
         for m in messages:
-            if m.get("role") != "system":
-                payload_messages.append(m)
+            if m.get("role") != "system" and (m.get("content") or "").strip():
+                payload_messages.append({"role": m["role"], "content": m["content"]})
 
-        candidate_models = ["qwen/qwen3.8-27b", self.model, "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+        candidate_models = [
+            "qwen/qwen3.8-27b",
+            self.model,
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b"
+        ]
         # Deduplicate while preserving order
         candidate_models = list(dict.fromkeys(candidate_models))
+
+        client = self._get_http_client()
+        last_error_msg = None
 
         for candidate in candidate_models:
             payload = {
@@ -84,40 +106,98 @@ class LlamaClient:
             }
 
             try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
-                    async with client.stream("POST", f"{self.api_base}/chat/completions", headers=headers, json=payload) as response:
-                        if response.status_code == 404:
-                            logger.warning(f"Model {candidate} not found on Groq, trying next fallback...")
-                            continue
-                        elif response.status_code != 200:
-                            error_body = await response.aread()
-                            logger.error(f"LLM API Error {response.status_code}: {error_body.decode('utf-8', errors='ignore')}")
-                            yield "I had a momentary glitch connecting to my speech brain. Could you repeat that?"
-                            return
-
-                        async for line in response.aiter_lines():
-                            if not line:
-                                continue
-                            if line.startswith("data: "):
-                                data_str = line[6:].strip()
-                                if data_str == "[DONE]":
-                                    break
-                                try:
-                                    chunk = json.loads(data_str)
-                                    delta = chunk.get("choices", [{}])[0].get("delta", {})
-                                    content = delta.get("content", "")
-                                    if content:
-                                        yield content
-                                except json.JSONDecodeError:
-                                    continue
-                        # Successfully streamed
+                async with client.stream("POST", f"{self.api_base}/chat/completions", headers=headers, json=payload) as response:
+                    if response.status_code == 404:
+                        logger.warning(f"Model {candidate} returned 404 on Groq, trying fallback...")
+                        continue
+                    elif response.status_code in (429, 500, 502, 503, 504):
+                        error_body = await response.aread()
+                        last_error_msg = f"HTTP {response.status_code}: {error_body.decode('utf-8', errors='ignore')}"
+                        logger.warning(f"Model {candidate} rate-limited/unavailable ({response.status_code}), trying fallback...")
+                        continue
+                    elif response.status_code != 200:
+                        error_body = await response.aread()
+                        logger.error(f"LLM API Error {response.status_code}: {error_body.decode('utf-8', errors='ignore')}")
+                        yield "I had a momentary glitch connecting to my speech brain. Could you repeat that?"
                         return
+
+                    yielded_any = False
+                    checked_think = False
+                    in_think_block = False
+                    lead_buffer = ""
+
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        if line.startswith("data: "):
+                            data_str = line[6:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                                content = delta.get("content", "")
+                                if not content:
+                                    continue
+
+                                if not checked_think:
+                                    lead_buffer += content
+                                    stripped = lead_buffer.lstrip()
+                                    if len(stripped) < 7 and "<think>".startswith(stripped):
+                                        continue
+                                    checked_think = True
+                                    if stripped.startswith("<think>"):
+                                        in_think_block = True
+                                        end_idx = stripped.find("</think>")
+                                        if end_idx != -1:
+                                            in_think_block = False
+                                            remainder = stripped[end_idx + len("</think>"):].lstrip()
+                                            if remainder:
+                                                yielded_any = True
+                                                yield remainder
+                                        continue
+                                    else:
+                                        yielded_any = True
+                                        yield lead_buffer
+                                        lead_buffer = ""
+                                        continue
+
+                                if in_think_block:
+                                    lead_buffer += content
+                                    end_idx = lead_buffer.find("</think>")
+                                    if end_idx != -1:
+                                        in_think_block = False
+                                        remainder = lead_buffer[end_idx + len("</think>"):].lstrip()
+                                        lead_buffer = ""
+                                        if remainder:
+                                            yielded_any = True
+                                            yield remainder
+                                    continue
+
+                                yielded_any = True
+                                yield content
+                            except json.JSONDecodeError:
+                                continue
+
+                    if not checked_think and lead_buffer.strip() and not lead_buffer.lstrip().startswith("<think>"):
+                        yielded_any = True
+                        yield lead_buffer
+
+                    if yielded_any:
+                        return
+                    logger.warning(f"Model {candidate} returned empty stream, trying next fallback...")
+                    continue
+
             except asyncio.CancelledError:
                 logger.info("LLM stream cancelled due to barge-in.")
                 raise
             except Exception as e:
+                last_error_msg = str(e)
                 logger.error(f"Exception streaming from {candidate}: {e}")
                 continue
+
+        logger.error(f"All candidate LLM models failed. Last error: {last_error_msg}")
+        yield "I hit a temporary connection slowdown with my language model. Please ask me again."
 
     async def _mock_stream_chat(self, messages: List[Dict[str, str]]) -> AsyncGenerator[str, None]:
         """

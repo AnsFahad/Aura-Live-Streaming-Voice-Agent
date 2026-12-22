@@ -9,7 +9,13 @@ class AuraVoiceClient {
         this.zeroGain = null;
         this.recognition = null;
         this.recognitionRunning = false;
+        this.recognitionStartedAt = 0;
         this.isRecording = false;
+        this.pendingInterimText = "";
+        this.interimCommitTimer = null;
+        this.lastSubmittedText = "";
+        this.lastSubmittedAt = 0;
+        this.lastPongAt = Date.now();
 
         // Audio playback & speech queue state
         this.activeSourceNodes = [];
@@ -159,6 +165,37 @@ class AuraVoiceClient {
 
         this.recognition.onstart = () => {
             this.recognitionRunning = true;
+            this.recognitionStartedAt = Date.now();
+        };
+
+        const commitFinalTranscript = (text) => {
+            const clean = (text || "").trim();
+            if (!clean) return;
+
+            this.pendingInterimText = "";
+            if (this.interimCommitTimer) {
+                clearTimeout(this.interimCommitTimer);
+                this.interimCommitTimer = null;
+            }
+
+            // Deduplicate rapid double-commits for the same utterance
+            const now = Date.now();
+            if (clean === this.lastSubmittedText && (now - this.lastSubmittedAt) < 4000) {
+                this.renderUserMessage(clean, true);
+                return;
+            }
+            this.lastSubmittedText = clean;
+            this.lastSubmittedAt = now;
+
+            this.renderUserMessage(clean, true);
+            this.statusLabel.textContent = "Thinking...";
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(JSON.stringify({
+                    type: "client_transcript",
+                    text: clean,
+                    is_final: true
+                }));
+            }
         };
 
         this.recognition.onresult = (event) => {
@@ -174,6 +211,14 @@ class AuraVoiceClient {
             }
 
             const spokenText = (final || interim).trim();
+            const isDelayedEchoOfLastTurn =
+                spokenText &&
+                spokenText === this.lastSubmittedText &&
+                (Date.now() - this.lastSubmittedAt) < 4000;
+
+            if (isDelayedEchoOfLastTurn) {
+                return;
+            }
 
             // Automatic Voice Barge-in
             if (spokenText && (this.isPlayingAudio || ("speechSynthesis" in window && window.speechSynthesis.speaking))) {
@@ -186,6 +231,7 @@ class AuraVoiceClient {
             }
 
             if (interim) {
+                this.pendingInterimText = interim.trim();
                 this.renderUserMessage(interim, false);
                 if (this.ws && this.ws.readyState === WebSocket.OPEN) {
                     this.ws.send(JSON.stringify({
@@ -194,17 +240,19 @@ class AuraVoiceClient {
                         is_final: false
                     }));
                 }
+
+                // Fallback: if Chrome stalls on interim without firing isFinal after 1.6s of silence, commit it
+                if (this.interimCommitTimer) clearTimeout(this.interimCommitTimer);
+                this.interimCommitTimer = setTimeout(() => {
+                    if (this.pendingInterimText && this.isRecording && !this.isPlayingAudio) {
+                        console.log("Committing stalled interim transcript:", this.pendingInterimText);
+                        commitFinalTranscript(this.pendingInterimText);
+                    }
+                }, 1600);
             }
 
             if (final) {
-                this.renderUserMessage(final, true);
-                if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                    this.ws.send(JSON.stringify({
-                        type: "client_transcript",
-                        text: final,
-                        is_final: true
-                    }));
-                }
+                commitFinalTranscript(final);
             }
         };
 
@@ -212,15 +260,28 @@ class AuraVoiceClient {
             if (e.error !== "no-speech" && e.error !== "aborted") {
                 console.warn("Speech recognition notice:", e.error);
             }
+            if (e.error === "network" || e.error === "audio-capture" || e.error === "service-not-allowed") {
+                this.recognitionRunning = false;
+                if (this.isRecording && !(this.audioMode === "speakers" && this.isPlayingAudio)) {
+                    setTimeout(() => {
+                        this.initSpeechRecognition();
+                        this.safeStartRecognition();
+                    }, 800);
+                }
+            }
         };
 
         this.recognition.onend = () => {
             this.recognitionRunning = false;
-            // Immediate debounced resurrection to prevent Chrome silence stalls
-            if (this.isRecording) {
+            // If Chrome closed recognition while an interim transcript wasn't finalized yet, commit it!
+            if (this.pendingInterimText && this.isRecording) {
+                commitFinalTranscript(this.pendingInterimText);
+            }
+            // Do not fight echo-gating while Aura is speaking on laptop speakers
+            if (this.isRecording && !(this.audioMode === "speakers" && this.isPlayingAudio)) {
                 setTimeout(() => {
                     this.safeStartRecognition();
-                }, 100);
+                }, 150);
             }
         };
     }
@@ -239,17 +300,48 @@ class AuraVoiceClient {
     }
 
     startKeepAliveWatchdog() {
-        // 1. WebSocket keep-alive ping every 10s
+        // 1. WebSocket keep-alive ping every 10s + silent-disconnect detection
         setInterval(() => {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                if (Date.now() - this.lastPongAt > 25000) {
+                    console.warn("WebSocket pong timeout — forcing clean reconnect...");
+                    try { this.ws.close(); } catch (e) {}
+                    return;
+                }
                 this.ws.send(JSON.stringify({ type: "ping" }));
             }
         }, 10000);
 
-        // 2. Speech recognition watchdog: Ensure recognition never dies after 5-6 sentences
+        // 2. Speech recognition & playback deadlock watchdog (every 2s)
         setInterval(() => {
+            // Heal stuck isPlayingAudio state if all synthesis/AudioBuffers actually finished
+            if (this.isPlayingAudio && !this.isSpeakingQueueActive && this.speechQueue.length === 0) {
+                const noSpeechActive = !("speechSynthesis" in window) || !window.speechSynthesis.speaking;
+                const noBuffersActive = this.activeSourceNodes.length === 0 ||
+                    (this.audioContext && this.audioContext.currentTime > this.nextPlaybackTime + 1.5);
+                if (noSpeechActive && noBuffersActive) {
+                    this.activeSourceNodes = [];
+                    this.isPlayingAudio = false;
+                    this.orb.classList.remove("speaking");
+                    this.statusLabel.textContent = this.isRecording ? "Listening... Speak naturally" : "Ready";
+                }
+            }
+
             if (this.isRecording && !this.isPlayingAudio && !this.recognitionRunning) {
                 this.safeStartRecognition();
+            }
+
+            // Proactively refresh Chrome SpeechRecognition every 45s while idle so it never hits 60s silent freeze
+            if (
+                this.isRecording &&
+                this.recognitionRunning &&
+                !this.isPlayingAudio &&
+                !this.pendingInterimText &&
+                this.recognitionStartedAt > 0 &&
+                (Date.now() - this.recognitionStartedAt) > 45000
+            ) {
+                console.log("Proactive SpeechRecognition refresh to avoid Chrome 60s freeze");
+                try { this.recognition.stop(); } catch (e) {}
             }
         }, 2000);
 
@@ -279,12 +371,14 @@ class AuraVoiceClient {
         this.ws.binaryType = "arraybuffer";
 
         this.ws.onopen = () => {
+            this.lastPongAt = Date.now();
             this.connDot.classList.add("connected");
             this.connStatus.textContent = "Connected";
             this.statusLabel.textContent = "Ready - Click to Talk";
         };
 
         this.ws.onmessage = async (event) => {
+            this.lastPongAt = Date.now();
             if (event.data instanceof ArrayBuffer) {
                 this.queueAudioChunk(event.data);
             } else {
@@ -351,6 +445,10 @@ class AuraVoiceClient {
 
             case "interrupt":
                 this.handleBargeInInterruption(msg);
+                break;
+
+            case "pong":
+                this.lastPongAt = Date.now();
                 break;
         }
     }

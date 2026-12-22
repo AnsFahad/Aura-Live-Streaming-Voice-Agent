@@ -91,6 +91,8 @@ async def websocket_chat_endpoint(websocket: WebSocket):
                         user_text = data.get("text", "").strip()
                         is_final = data.get("is_final", False)
                         if user_text:
+                            if session.is_duplicate_turn(user_text):
+                                continue
                             session.current_user_transcript = user_text
                             # Automatic voice barge-in: If user speaks while assistant is speaking, cut off immediately!
                             if session.assistant_is_speaking:
