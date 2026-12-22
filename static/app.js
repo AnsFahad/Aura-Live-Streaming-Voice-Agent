@@ -25,11 +25,13 @@ class AuraVoiceClient {
         this.speechQueue = [];
         this.isSpeakingQueueActive = false;
         this.selectedVoice = null;
+        this.selectedVoiceName = this.getStoredPref("aura_browser_voice_name");
         this.fallbackBrowserVoice = null;
         this.usingCartesiaVoices = false;
-        this.serverVoicesLoaded = false;
+        this.sessionTtsMode = null;
+        this._voicesPromise = null;
         this.cartesiaVoiceId = this.getStoredPref("aura_cartesia_voice_id");
-        this.savedBrowserVoiceName = this.getStoredPref("aura_browser_voice_name");
+        this.savedBrowserVoiceName = this.selectedVoiceName;
         this.userSelectedBrowserVoice = false;
         this.currentUtterance = null; // Strong reference to prevent V8 GC bug
         this.utteranceStartedAt = 0;
@@ -342,6 +344,7 @@ class AuraVoiceClient {
                     this.flashStatusSub(`Cartesia voice switched to ${voiceLabel}`);
                 } else {
                     this.userSelectedBrowserVoice = true;
+                    this.selectedVoiceName = val;
                     this.setStoredPref("aura_browser_voice_name", val);
                     const voices = ("speechSynthesis" in window) ? window.speechSynthesis.getVoices() : [];
                     this.selectedVoice = voices.find((v) => v.name === val) || null;
@@ -353,40 +356,48 @@ class AuraVoiceClient {
     }
 
     async loadServerVoices() {
-        try {
-            const resp = await fetch("/api/voices");
-            if (!resp.ok) return;
-            const data = await resp.json();
+        if (this._voicesPromise) return this._voicesPromise;
 
-            if (data.tts_mode === "cartesia" && Array.isArray(data.voices) && data.voices.length > 0 && this.voiceSelect) {
-                this.usingCartesiaVoices = true;
-                this.serverVoicesLoaded = true;
+        this._voicesPromise = (async () => {
+            try {
+                const resp = await fetch("/api/voices");
+                if (!resp.ok) return;
+                const data = await resp.json();
 
-                this.voiceSelect.innerHTML = "";
-                data.voices.forEach((v) => {
-                    const opt = document.createElement("option");
-                    opt.value = v.id;
-                    opt.textContent = v.gender ? `${v.name} (${v.gender})` : v.name;
-                    if (v.description) opt.title = v.description;
-                    this.voiceSelect.appendChild(opt);
-                });
+                // Respect live WebSocket session mode: do not show Cartesia voices if WS fell back to mock
+                const liveMode = this.sessionTtsMode || data.tts_mode;
+                if (liveMode === "cartesia" && data.tts_mode === "cartesia" && Array.isArray(data.voices) && data.voices.length > 0 && this.voiceSelect) {
+                    this.usingCartesiaVoices = true;
 
-                const validSaved = this.cartesiaVoiceId && data.voices.some((v) => v.id === this.cartesiaVoiceId);
-                const chosenId = validSaved
-                    ? this.cartesiaVoiceId
-                    : (data.default_voice_id || data.voices[0].id);
+                    this.voiceSelect.innerHTML = "";
+                    data.voices.forEach((v) => {
+                        const opt = document.createElement("option");
+                        opt.value = v.id;
+                        opt.textContent = v.gender ? `${v.name} (${v.gender})` : v.name;
+                        if (v.description) opt.title = v.description;
+                        this.voiceSelect.appendChild(opt);
+                    });
 
-                this.cartesiaVoiceId = chosenId;
-                this.voiceSelect.value = chosenId;
-                this.sendVoicePreference();
-            } else {
-                this.usingCartesiaVoices = false;
-                this.serverVoicesLoaded = true;
-                if (this.populateBrowserVoices) this.populateBrowserVoices();
+                    const validSaved = this.cartesiaVoiceId && data.voices.some((v) => v.id === this.cartesiaVoiceId);
+                    const chosenId = validSaved
+                        ? this.cartesiaVoiceId
+                        : (data.default_voice_id || data.voices[0].id);
+
+                    this.cartesiaVoiceId = chosenId;
+                    this.voiceSelect.value = chosenId;
+                    this.sendVoicePreference();
+                } else {
+                    this.usingCartesiaVoices = false;
+                    if (this.populateBrowserVoices) this.populateBrowserVoices();
+                }
+            } catch (err) {
+                console.warn("Could not load server voice catalog:", err);
+            } finally {
+                this._voicesPromise = null;
             }
-        } catch (err) {
-            console.warn("Could not load server voice catalog:", err);
-        }
+        })();
+
+        return this._voicesPromise;
     }
 
     sendVoicePreference() {
@@ -665,18 +676,22 @@ class AuraVoiceClient {
         switch (msg.type) {
             case "connected":
                 console.log("Aura connected modes:", msg.modes);
+                if (msg.modes && msg.modes.tts_error) {
+                    console.warn("Cartesia WS fallback note:", msg.modes.tts_error);
+                }
+                this.sessionTtsMode = (msg.modes && msg.modes.tts_mode) || "mock";
                 if (this.valMode) {
                     const modes = msg.modes || {};
                     this.isMockMode = (modes.tts_mode === "mock");
                     this.valMode.textContent = this.isMockMode ? "Simulation" : "Production";
                 }
-                if (msg.modes && msg.modes.tts_mode === "cartesia") {
+                if (this.sessionTtsMode === "cartesia") {
                     if (!this.usingCartesiaVoices) {
                         this.loadServerVoices();
                     } else {
                         this.sendVoicePreference();
                     }
-                } else if (msg.modes && msg.modes.tts_mode === "mock") {
+                } else {
                     this.usingCartesiaVoices = false;
                     if (this.populateBrowserVoices) this.populateBrowserVoices();
                 }
@@ -758,8 +773,19 @@ class AuraVoiceClient {
                 window.speechSynthesis.resume();
             }
 
+            const voices = ("speechSynthesis" in window) ? window.speechSynthesis.getVoices() : [];
+            let activeVoice = null;
+            if (!useDefaultVoice) {
+                if (this.usingCartesiaVoices) {
+                    activeVoice = this.fallbackBrowserVoice;
+                } else {
+                    const targetName = this.selectedVoiceName || (this.selectedVoice ? this.selectedVoice.name : "");
+                    activeVoice = (targetName && voices.find((v) => v.name === targetName)) || this.selectedVoice || null;
+                }
+            }
+
             const utterance = new SpeechSynthesisUtterance(text);
-            utterance.rate = 1.1;
+            utterance.rate = (!activeVoice || activeVoice.localService) ? 1.05 : 1.0;
             utterance.pitch = 1.0;
             utterance.volume = 1.0;
 
@@ -768,9 +794,9 @@ class AuraVoiceClient {
             this.utteranceStartedAt = Date.now();
             window._activeUtterance = utterance;
 
-            const activeVoice = this.usingCartesiaVoices ? this.fallbackBrowserVoice : this.selectedVoice;
             if (!useDefaultVoice && activeVoice) {
                 utterance.voice = activeVoice;
+                if (activeVoice.lang) utterance.lang = activeVoice.lang;
             }
 
             let completed = false;

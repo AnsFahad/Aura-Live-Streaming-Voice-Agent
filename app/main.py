@@ -69,6 +69,7 @@ async def websocket_chat_endpoint(websocket: WebSocket):
                 "asr_mode": "mock" if session.asr.is_mock else "deepgram",
                 "llm_mode": "mock" if settings.is_mock_llm else "groq/llama3",
                 "tts_mode": "mock" if session.tts.is_mock else "cartesia",
+                "tts_error": session.tts.connect_error,
                 "vad_mode": "silero_onnx"
             }
         })

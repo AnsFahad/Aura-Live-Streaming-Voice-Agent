@@ -41,6 +41,7 @@ async def list_cartesia_voices() -> List[Dict[str, str]]:
 
     for version in ("2026-08-14", "2025-04-16"):
         headers = {
+            "Authorization": f"Bearer {settings.CARTESIA_API_KEY}",
             "X-API-Key": settings.CARTESIA_API_KEY,
             "Cartesia-Version": version,
         }
@@ -101,9 +102,11 @@ async def list_cartesia_voices() -> List[Dict[str, str]]:
 
 class CartesiaStreamingTTS:
     """
-    Streaming Text-to-Speech client for Cartesia AI Sonic API via WebSocket.
+    Streaming Text-to-Speech client for Cartesia AI Sonic API (WebSocket + HTTP /tts/bytes fallback).
     Accepts text clauses/sentences and yields raw 16kHz 16-bit PCM audio chunks.
     """
+    _shared_http_client: Optional[httpx.AsyncClient] = None
+
     def __init__(self, context_id: str):
         self.context_id = context_id
         self._active_context_id: Optional[str] = None
@@ -112,7 +115,26 @@ class CartesiaStreamingTTS:
         self.model_id = settings.CARTESIA_MODEL
         self.is_mock = settings.is_mock_tts
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
+        self.ws_version: str = "2026-08-14"
+        self.use_http_fallback: bool = False
+        self.connect_error: Optional[str] = None
         self._connected = False
+
+    @classmethod
+    def _get_http_client(cls) -> httpx.AsyncClient:
+        if cls._shared_http_client is None or cls._shared_http_client.is_closed:
+            cls._shared_http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(12.0, connect=6.0),
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+            )
+        return cls._shared_http_client
+
+    @staticmethod
+    def _format_voice_param(voice_id: str, api_version: str):
+        """Cartesia >= 2026-08-14 expects voice ID string directly; older versions expect {mode, id}."""
+        if api_version >= "2026-06-01":
+            return voice_id
+        return {"mode": "id", "id": voice_id}
 
     def set_voice(self, voice_id: str) -> bool:
         """Updates active Cartesia voice ID for subsequent synthesis chunks."""
@@ -124,31 +146,104 @@ class CartesiaStreamingTTS:
         return True
 
     async def connect(self):
-        """Connects to Cartesia TTS WebSocket."""
+        """Connects to Cartesia TTS WebSocket, falling back to Cartesia HTTP /tts/bytes if WS fails."""
         if self.is_mock:
             self._connected = True
             logger.info("CartesiaStreamingTTS connected in MOCK / OFFLINE mode.")
             return
 
-        url = f"{settings.CARTESIA_WS_URL}?api_key={self.api_key}&cartesia_version=2026-08-14"
+        last_err = None
+        for version in ("2026-08-14", "2025-04-16"):
+            url = f"{settings.CARTESIA_WS_URL}?api_key={self.api_key}&cartesia_version={version}"
+            headers = {
+                "Authorization": f"Bearer {self.api_key}",
+                "X-API-Key": self.api_key,
+                "Cartesia-Version": version,
+            }
+            try:
+                self.ws = await websockets.connect(url, additional_headers=headers, open_timeout=8)
+                self.ws_version = version
+                self.use_http_fallback = False
+                self.connect_error = None
+                self._connected = True
+                logger.info(f"Connected to Cartesia AI Sonic WebSocket (version={version}).")
+                return
+            except Exception as e:
+                last_err = str(e)
+                logger.warning(f"Cartesia WebSocket connect failed (version={version}): {e}")
+                self.ws = None
+
+        # Keep Cartesia active via REST HTTP streaming (/tts/bytes) rather than dropping to mock mode
+        self.connect_error = last_err
+        self.use_http_fallback = True
+        self._connected = True
+        logger.warning(f"Cartesia WebSocket unavailable ({last_err}); using Cartesia HTTP /tts/bytes.")
+
+    async def _stream_speech_http(self, text_chunk: str) -> AsyncGenerator[bytes, None]:
+        """Streams raw 16kHz PCM chunks from Cartesia REST POST /tts/bytes."""
+        client = self._get_http_client()
+        candidate_models = list(dict.fromkeys([self.model_id, "sonic-3.6", "sonic-3", "sonic-2"]))
         headers = {
+            "Authorization": f"Bearer {self.api_key}",
             "X-API-Key": self.api_key,
-            "Cartesia-Version": "2026-08-14"
+            "Cartesia-Version": "2026-08-14",
+            "Content-Type": "application/json",
         }
-        try:
-            self.ws = await websockets.connect(url, additional_headers=headers)
-            self._connected = True
-            logger.info("Connected to Cartesia AI Sonic WebSocket.")
-        except Exception as e:
-            logger.error(f"Failed to connect to Cartesia: {e}. Falling back to mock TTS.")
-            self.is_mock = True
-            self._connected = True
+
+        for model_candidate in candidate_models:
+            payload = {
+                "model_id": model_candidate,
+                "transcript": text_chunk,
+                "voice": self.voice_id,
+                "output_format": {
+                    "container": "raw",
+                    "encoding": "pcm_s16le",
+                    "sample_rate": settings.SAMPLE_RATE,
+                },
+                "language": "en",
+            }
+            try:
+                async with client.stream("POST", "https://api.cartesia.ai/tts/bytes", headers=headers, json=payload) as resp:
+                    if resp.status_code in (401, 402, 403):
+                        err_body = (await resp.aread()).decode("utf-8", errors="ignore")
+                        self.connect_error = f"HTTP {resp.status_code}: {err_body[:160]}"
+                        logger.error(f"Cartesia auth/billing error on /tts/bytes ({resp.status_code}): {err_body[:200]}")
+                        self.is_mock = True
+                        return
+                    if resp.status_code != 200:
+                        err_body = (await resp.aread()).decode("utf-8", errors="ignore")
+                        logger.warning(f"Cartesia /tts/bytes {model_candidate} returned HTTP {resp.status_code}: {err_body[:200]}")
+                        continue
+
+                    buffer = bytearray()
+                    yielded_any = False
+                    async for chunk in resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        buffer.extend(chunk)
+                        # Align PCM chunks to even 2-byte sample boundaries
+                        even_len = len(buffer) - (len(buffer) % 2)
+                        if even_len >= 2048:
+                            yield bytes(buffer[:even_len])
+                            del buffer[:even_len]
+                            yielded_any = True
+                    even_len = len(buffer) - (len(buffer) % 2)
+                    if even_len > 0:
+                        yield bytes(buffer[:even_len])
+                        yielded_any = True
+                    if yielded_any:
+                        self.model_id = model_candidate
+                        self.connect_error = None
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"Cartesia HTTP /tts/bytes exception ({model_candidate}): {e}")
 
     async def stream_speech(self, text_chunk: str, is_last_chunk: bool = False) -> AsyncGenerator[bytes, None]:
         """
         Sends a sentence/clause to Cartesia and streams back raw audio PCM chunks.
-        Uses isolated per-chunk context_id with continue=False so every sentence
-        terminates cleanly with a 'done' signal instead of stalling on continuation.
+        Uses Cartesia WebSocket (or HTTP /tts/bytes fallback) with current self.voice_id.
         Handles barge-in cancellation via asyncio.CancelledError.
         """
         if not text_chunk.strip():
@@ -159,7 +254,13 @@ class CartesiaStreamingTTS:
                 yield audio_chunk
             return
 
+        if self.use_http_fallback:
+            async for audio_chunk in self._stream_speech_http(text_chunk):
+                yield audio_chunk
+            return
+
         candidate_models = list(dict.fromkeys([self.model_id, "sonic-3.6", "sonic-3", "sonic-2"]))
+        voice_payload = self._format_voice_param(self.voice_id, self.ws_version)
 
         for model_candidate in candidate_models:
             req_context_id = f"{self.context_id}-{uuid.uuid4().hex[:8]}"
@@ -170,10 +271,7 @@ class CartesiaStreamingTTS:
                 "model_id": model_candidate,
                 "transcript": text_chunk,
                 "language": "en",
-                "voice": {
-                    "mode": "id",
-                    "id": self.voice_id
-                },
+                "voice": voice_payload,
                 "output_format": {
                     "container": "raw",
                     "encoding": "pcm_s16le",
@@ -185,8 +283,14 @@ class CartesiaStreamingTTS:
             try:
                 if not self.ws:
                     await self.connect()
-                    if self.is_mock or not self.ws:
+                    if self.is_mock:
                         return
+                    if self.use_http_fallback or not self.ws:
+                        async for audio_chunk in self._stream_speech_http(text_chunk):
+                            yield audio_chunk
+                        return
+                    voice_payload = self._format_voice_param(self.voice_id, self.ws_version)
+                    payload["voice"] = voice_payload
 
                 try:
                     await self.ws.send(json.dumps(payload))
@@ -194,8 +298,14 @@ class CartesiaStreamingTTS:
                     logger.info("Cartesia WebSocket closed between turns; reconnecting...")
                     self.ws = None
                     await self.connect()
-                    if self.is_mock or not self.ws:
+                    if self.is_mock:
                         return
+                    if self.use_http_fallback or not self.ws:
+                        async for audio_chunk in self._stream_speech_http(text_chunk):
+                            yield audio_chunk
+                        return
+                    voice_payload = self._format_voice_param(self.voice_id, self.ws_version)
+                    payload["voice"] = voice_payload
                     await self.ws.send(json.dumps(payload))
 
                 yielded_audio = False
@@ -220,10 +330,17 @@ class CartesiaStreamingTTS:
                                 yield base64.b64decode(b64_audio)
                         elif data.get("type") == "error" or data.get("error"):
                             err_text = str(data).lower()
-                            logger.error(f"Cartesia TTS API error ({model_candidate}): {data}")
-                            if "model" in err_text or "sunset" in err_text or "not_found" in err_text:
+                            logger.error(f"Cartesia TTS API error ({model_candidate}, version={self.ws_version}): {data}")
+                            if "voice" in err_text and isinstance(voice_payload, dict):
+                                voice_payload = self.voice_id
                                 retry_next_model = True
-                            else:
+                            elif "voice" in err_text and isinstance(voice_payload, str):
+                                voice_payload = {"mode": "id", "id": self.voice_id}
+                                retry_next_model = True
+                            elif "model" in err_text or "sunset" in err_text or "not_found" in err_text:
+                                retry_next_model = True
+                            elif any(k in err_text for k in ("unauthorized", "invalid api", "credit", "quota", "payment")):
+                                self.connect_error = str(data.get("error") or data)[:160]
                                 self.is_mock = True
                             break
                         elif data.get("done", False) or data.get("type") in ("done", "flush_done"):
@@ -233,9 +350,13 @@ class CartesiaStreamingTTS:
                     continue
                 if yielded_audio:
                     self.model_id = model_candidate
+                    self.connect_error = None
                     return
-                # Fatal Cartesia error or empty response -> fall back cleanly
-                self.is_mock = True
+                if not self.is_mock:
+                    # Fall back to Cartesia HTTP /tts/bytes before falling back to browser TTS
+                    async for audio_chunk in self._stream_speech_http(text_chunk):
+                        yielded_audio = True
+                        yield audio_chunk
                 return
 
             except asyncio.CancelledError:
@@ -250,13 +371,13 @@ class CartesiaStreamingTTS:
                 logger.warning(f"Cartesia WS closed mid-stream ({model_candidate}): {e}; resetting socket.")
                 self.ws = None
                 if not yielded_audio:
-                    # Retry once with fresh connection before falling back to browser TTS
                     continue
                 return
             except Exception as e:
-                logger.error(f"Error in Cartesia TTS stream ({model_candidate}): {e}. Falling back to browser TTS.")
+                logger.error(f"Error in Cartesia TTS WS stream ({model_candidate}): {e}; trying HTTP /tts/bytes.")
                 self.ws = None
-                self.is_mock = True
+                async for audio_chunk in self._stream_speech_http(text_chunk):
+                    yield audio_chunk
                 return
 
     async def _mock_stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:

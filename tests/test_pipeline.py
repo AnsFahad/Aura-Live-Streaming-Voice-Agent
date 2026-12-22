@@ -96,3 +96,5 @@ def test_cartesia_set_voice_updates_active_voice():
     assert tts.set_voice("   ") is False
     assert tts.voice_id == "694f9389-aac1-45b6-b726-9d9369183238"
     assert original_voice != ""
+    assert tts._format_voice_param("abc", "2026-08-14") == "abc"
+    assert tts._format_voice_param("abc", "2025-04-16") == {"mode": "id", "id": "abc"}
