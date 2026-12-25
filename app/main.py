@@ -96,8 +96,8 @@ async def websocket_chat_endpoint(websocket: WebSocket):
                             if session.is_duplicate_turn(user_text):
                                 continue
                             session.current_user_transcript = user_text
-                            # Automatic voice barge-in: If user speaks while assistant is speaking, cut off immediately!
-                            if session.assistant_is_speaking:
+                            # Automatic voice barge-in: If user speaks while assistant is speaking or client is playing, cut off immediately!
+                            if session.assistant_is_speaking or session.client_is_playing:
                                 await session._trigger_barge_in()
 
                             if is_final:
@@ -105,6 +105,8 @@ async def websocket_chat_endpoint(websocket: WebSocket):
                                 session._schedule_pipeline(user_text)
                             else:
                                 await session.asr.inject_client_transcript(user_text, is_final=False)
+                    elif data.get("type") == "playback_state":
+                        session.set_client_playback(bool(data.get("is_playing", False)))
                     elif data.get("type") == "barge_in_interrupt":
                         await session._trigger_barge_in()
                     elif data.get("type") == "set_voice":

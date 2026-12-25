@@ -42,6 +42,7 @@ class SessionContext:
         # State tracking
         self.is_active = True
         self.assistant_is_speaking = False
+        self.client_is_playing = False
         self.conversation_history: List[Dict[str, str]] = []
         self.current_user_transcript = ""
 
@@ -73,19 +74,25 @@ class SessionContext:
         """Updates active TTS voice for subsequent replies in this session."""
         return self.tts.set_voice(voice_id)
 
+    def set_client_playback(self, is_playing: bool):
+        """Tracks whether client speaker/browser TTS queue is still actively playing."""
+        self.client_is_playing = bool(is_playing)
+
     async def handle_audio_frame(self, pcm_bytes: bytes):
         """Processes incoming 16kHz PCM audio bytes from client."""
         if not self.is_active:
             return
 
+        speaking_now = self.assistant_is_speaking or self.client_is_playing
+
         # 1. Silero VAD evaluation
         prob, turn_completed, should_barge_in = self.vad.process_pcm_bytes(
             pcm_bytes,
-            assistant_is_speaking=self.assistant_is_speaking
+            assistant_is_speaking=speaking_now
         )
 
         # 2. Barge-in handling
-        if should_barge_in and self.assistant_is_speaking:
+        if should_barge_in and speaking_now:
             await self._trigger_barge_in()
 
         # 3. Stream audio frame to ASR
@@ -121,6 +128,9 @@ class SessionContext:
 
                 if not text:
                     continue
+
+                if self.assistant_is_speaking or self.client_is_playing:
+                    await self._trigger_barge_in()
 
                 if is_final:
                     self.current_user_transcript = text
@@ -178,13 +188,20 @@ class SessionContext:
         Orchestrates LLM generation -> Sentence Boundary Buffering -> Streaming TTS -> Audio Playback.
         """
         self.total_turns += 1
+        turn_id = self.total_turns
         self.assistant_is_speaking = True
         self.first_token_timestamp = 0.0
         self.first_audio_timestamp = 0.0
 
         start_time = self.speech_end_timestamp or time.perf_counter()
         self.speech_end_timestamp = 0.0
-        logger.info(f"Starting response generation for: '{user_text}'")
+        logger.info(f"Starting response generation (turn={turn_id}) for: '{user_text}'")
+
+        # Tell client a new turn is starting so any leftover audio queue from prior turns flushes immediately
+        await self._send_control({
+            "type": "turn_start",
+            "turn_id": turn_id
+        })
 
         # Keep sliding window of last 4 messages to prevent prompt token accumulation & latency drift
         if len(self.conversation_history) > 4:
@@ -206,6 +223,7 @@ class SessionContext:
                     ttft_ms = round((self.first_token_timestamp - start_time) * 1000, 1)
                     await self._send_control({
                         "type": "metric_ttft",
+                        "turn_id": turn_id,
                         "ttft_ms": ttft_ms
                     })
 
@@ -214,6 +232,7 @@ class SessionContext:
                 # Send partial assistant text to UI
                 await self._send_control({
                     "type": "assistant_transcript",
+                    "turn_id": turn_id,
                     "text": full_assistant_reply,
                     "is_final": False
                 })
@@ -222,14 +241,14 @@ class SessionContext:
                 sentences = self.sentence_buffer.process_token(token)
                 for sentence in sentences:
                     spoken_sentences.append(sentence)
-                    await self._synthesize_and_stream_audio(sentence, is_last=False, start_time=start_time)
+                    await self._synthesize_and_stream_audio(sentence, is_last=False, start_time=start_time, turn_id=turn_id)
 
             # Flush remaining buffer tokens
             remaining_sentences = self.sentence_buffer.flush()
             for i, rem_sentence in enumerate(remaining_sentences):
                 spoken_sentences.append(rem_sentence)
                 is_last = (i == len(remaining_sentences) - 1)
-                await self._synthesize_and_stream_audio(rem_sentence, is_last=is_last, start_time=start_time)
+                await self._synthesize_and_stream_audio(rem_sentence, is_last=is_last, start_time=start_time, turn_id=turn_id)
 
             # Finalize assistant turn in history only if non-empty reply was produced
             final_reply = full_assistant_reply.strip()
@@ -237,6 +256,7 @@ class SessionContext:
                 self.conversation_history.append({"role": "assistant", "content": final_reply})
                 await self._send_control({
                     "type": "assistant_transcript",
+                    "turn_id": turn_id,
                     "text": final_reply,
                     "is_final": True
                 })
@@ -247,10 +267,11 @@ class SessionContext:
                 fallback_msg = "Sorry, I didn't catch a clear response from my model. Please try asking again."
                 await self._send_control({
                     "type": "assistant_transcript",
+                    "turn_id": turn_id,
                     "text": fallback_msg,
                     "is_final": True
                 })
-                await self._synthesize_and_stream_audio(fallback_msg, is_last=True, start_time=start_time)
+                await self._synthesize_and_stream_audio(fallback_msg, is_last=True, start_time=start_time, turn_id=turn_id)
 
         except asyncio.CancelledError:
             logger.info("Pipeline cancelled mid-generation by barge-in.")
@@ -269,7 +290,7 @@ class SessionContext:
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         return cleaned
 
-    async def _synthesize_and_stream_audio(self, sentence: str, is_last: bool, start_time: float):
+    async def _synthesize_and_stream_audio(self, sentence: str, is_last: bool, start_time: float, turn_id: int = 0):
         """Streams a sentence chunk through Cartesia TTS or speaks via natural voice."""
         spoken_text = self._clean_for_tts(sentence)
         if not spoken_text:
@@ -284,6 +305,7 @@ class SessionContext:
             logger.info(f"⚡ Time-To-First-Audio (Response Latency): {ttfa_ms}ms")
             await self._send_control({
                 "type": "metric_ttfa",
+                "turn_id": turn_id,
                 "ttfa_ms": ttfa_ms
             })
 
@@ -291,6 +313,7 @@ class SessionContext:
             # Deliver sentence chunk to client immediately for instant browser voice playback
             await self._send_control({
                 "type": "speak_sentence",
+                "turn_id": turn_id,
                 "text": spoken_text,
                 "is_last": is_last
             })
@@ -313,6 +336,7 @@ class SessionContext:
                 })
             await self._send_control({
                 "type": "speak_sentence",
+                "turn_id": turn_id,
                 "text": spoken_text,
                 "is_last": is_last
             })
@@ -327,6 +351,7 @@ class SessionContext:
         logger.info("🚨 BARGE-IN TRIGGERED: User interrupted assistant playback!")
         self.barge_in_count += 1
         self.assistant_is_speaking = False
+        self.client_is_playing = False
 
         if self.pipeline_task and not self.pipeline_task.done():
             self.pipeline_task.cancel()

@@ -6,6 +6,7 @@ from app.vad.silero import SileroVAD, VoiceActivityDetector
 from app.llm.sentence_buffer import SentenceBoundaryBuffer
 from app.tts.cartesia_stream import CartesiaStreamingTTS
 from app.asr.deepgram_stream import DeepgramStreamingASR
+from app.session import SessionContext
 
 def test_silero_vad_initialization():
     assert os.path.exists(settings.VAD_MODEL_PATH), "VAD ONNX model file must exist"
@@ -141,3 +142,28 @@ def test_deepgram_receive_handles_list_channel_events():
     assert len(events) == 1
     assert events[0]["text"] == "hello aura"
     assert events[0]["is_final"] is True
+
+
+def test_session_client_playback_barge_in_reset():
+    import asyncio
+    import json
+
+    class FakeWS:
+        def __init__(self):
+            self.texts = []
+
+        async def send_text(self, data: str):
+            self.texts.append(json.loads(data))
+
+    async def _run():
+        ws = FakeWS()
+        session = SessionContext("test-barge-in", ws)
+        session.set_client_playback(True)
+        assert session.client_is_playing is True
+
+        await session._trigger_barge_in()
+        assert session.client_is_playing is False
+        assert session.barge_in_count == 1
+        assert any(msg.get("type") == "interrupt" for msg in ws.texts)
+
+    asyncio.run(_run())

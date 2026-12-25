@@ -23,6 +23,9 @@ class AuraVoiceClient {
         // Audio playback & speech queue state
         this.activeSourceNodes = [];
         this.isPlayingAudio = false;
+        this._lastSentPlayingState = false;
+        this.playbackEpoch = 0;
+        this.activeServerTurnId = 0;
         this.nextPlaybackTime = 0;
         this.isMockMode = true;
         this.speechQueue = [];
@@ -605,7 +608,7 @@ class AuraVoiceClient {
                     (this.audioContext && this.audioContext.currentTime > this.nextPlaybackTime + 1.5);
                 if (noSpeechActive && noBuffersActive) {
                     this.activeSourceNodes = [];
-                    this.isPlayingAudio = false;
+                    this.setPlaybackState(false);
                     this.setOrbState(
                         this.isRecording ? "listening" : "ready",
                         this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk"
@@ -724,6 +727,19 @@ class AuraVoiceClient {
                 console.log("Backend TTS voice updated:", msg.voice_id);
                 break;
 
+            case "turn_start":
+                if (msg.turn_id && msg.turn_id > this.activeServerTurnId) {
+                    this.activeServerTurnId = msg.turn_id;
+                    this.flushAudioPlayback();
+                    this.finalizeOpenAssistantBubble();
+                }
+                break;
+
+            case "flush_audio":
+                this.flushAudioPlayback();
+                this.finalizeOpenAssistantBubble();
+                break;
+
             case "tts_mode_changed":
                 this.sessionTtsMode = msg.tts_mode || "mock";
                 this.isMockMode = (this.sessionTtsMode === "mock");
@@ -751,10 +767,16 @@ class AuraVoiceClient {
                 break;
 
             case "assistant_transcript":
+                if (msg.turn_id && this.activeServerTurnId && msg.turn_id < this.activeServerTurnId) {
+                    break;
+                }
                 this.renderAssistantMessage(msg.text, msg.is_final);
                 break;
 
             case "speak_sentence":
+                if (msg.turn_id && this.activeServerTurnId && msg.turn_id < this.activeServerTurnId) {
+                    break;
+                }
                 console.log("TTS browser speech_sentence:", msg.text);
                 this.speakNaturalVoice(msg.text);
                 break;
@@ -781,6 +803,26 @@ class AuraVoiceClient {
         }
     }
 
+    setPlaybackState(isPlaying) {
+        const nextState = Boolean(isPlaying);
+        this.isPlayingAudio = nextState;
+        if (this._lastSentPlayingState !== nextState && this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this._lastSentPlayingState = nextState;
+            this.ws.send(JSON.stringify({
+                type: "playback_state",
+                is_playing: nextState
+            }));
+        }
+    }
+
+    finalizeOpenAssistantBubble() {
+        if (this.currentAssistantBubble) {
+            this.currentAssistantBubble.classList.remove("partial");
+            this.currentAssistantBubble = null;
+            this.currentAssistantTimeEl = null;
+        }
+    }
+
     speakNaturalVoice(text) {
         if (!("speechSynthesis" in window)) return;
 
@@ -794,9 +836,10 @@ class AuraVoiceClient {
     processSpeechQueue() {
         if (this.isSpeakingQueueActive || this.speechQueue.length === 0) return;
 
+        const myEpoch = this.playbackEpoch;
         const text = this.speechQueue.shift();
         this.isSpeakingQueueActive = true;
-        this.isPlayingAudio = true;
+        this.setPlaybackState(true);
         this.setOrbState(
             "speaking",
             this.audioMode === "speakers" ? "Aura speaking..." : "Aura speaking... (Speak to interrupt)"
@@ -807,6 +850,8 @@ class AuraVoiceClient {
         }
 
         const speakAttempt = (useDefaultVoice) => {
+            if (myEpoch !== this.playbackEpoch) return;
+
             if ("speechSynthesis" in window) {
                 window.speechSynthesis.resume();
             }
@@ -847,6 +892,8 @@ class AuraVoiceClient {
                 if (completed) return;
                 completed = true;
                 clearTimeout(failsafeTimer);
+                if (myEpoch !== this.playbackEpoch) return;
+
                 this.isSpeakingQueueActive = false;
                 this.currentUtterance = null;
                 this.utteranceStartedAt = 0;
@@ -855,7 +902,7 @@ class AuraVoiceClient {
                 if (this.speechQueue.length > 0) {
                     this.processSpeechQueue();
                 } else {
-                    this.isPlayingAudio = false;
+                    this.setPlaybackState(false);
                     this.setOrbState(
                         this.isRecording ? "listening" : "ready",
                         this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk"
@@ -869,8 +916,15 @@ class AuraVoiceClient {
 
             utterance.onend = completeUtterance;
             utterance.onerror = (err) => {
-                if (completed) return;
-                console.warn("SpeechSynthesis error:", err && err.error ? err.error : err);
+                if (completed || myEpoch !== this.playbackEpoch) return;
+                const errType = err && err.error ? String(err.error) : "";
+                // Never resurrect cancelled speech when barge-in or turn switch calls speechSynthesis.cancel()
+                if (errType === "interrupted" || errType === "canceled") {
+                    completed = true;
+                    clearTimeout(failsafeTimer);
+                    return;
+                }
+                console.warn("SpeechSynthesis error:", errType || err);
                 // If custom/remote browser voice failed, retry once with OS default without erasing selection
                 if (!useDefaultVoice && utterance.voice) {
                     completed = true;
@@ -890,6 +944,7 @@ class AuraVoiceClient {
     handleBargeInInterruption(msg) {
         console.warn("⚡ AUTOMATIC BARGE-IN: User speech interrupted playback!");
         this.flushAudioPlayback();
+        this.finalizeOpenAssistantBubble();
         this.setOrbState("interrupted", "Interrupted! Listening to your voice...");
 
         if (this.valBargeIn && msg.barge_in_count) {
@@ -966,6 +1021,7 @@ class AuraVoiceClient {
         this.unlockAudioPlayback();
         console.warn("🛑 MANUAL STOP RESPONSE clicked by user.");
         this.flushAudioPlayback();
+        this.finalizeOpenAssistantBubble();
         this.setOrbState("interrupted", "Response stopped. Listening...");
 
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -1125,18 +1181,20 @@ class AuraVoiceClient {
         this.nextPlaybackTime = startTime + audioBuffer.duration;
 
         this.activeSourceNodes.push(source);
-        this.isPlayingAudio = true;
+        this.setPlaybackState(true);
         this.setOrbState("speaking", "Aura speaking...");
 
         if (this.audioMode === "speakers" && this.recognition && this.recognitionRunning) {
             try { this.recognition.stop(); } catch (e) {}
         }
 
+        const myEpoch = this.playbackEpoch;
         source.onended = () => {
             const idx = this.activeSourceNodes.indexOf(source);
             if (idx > -1) this.activeSourceNodes.splice(idx, 1);
+            if (myEpoch !== this.playbackEpoch) return;
             if (this.activeSourceNodes.length === 0) {
-                this.isPlayingAudio = false;
+                this.setPlaybackState(false);
                 this.setOrbState(
                     this.isRecording ? "listening" : "ready",
                     this.isRecording ? "Listening... Speak naturally" : "Ready - Click to Talk"
@@ -1149,9 +1207,11 @@ class AuraVoiceClient {
     }
 
     flushAudioPlayback() {
+        this.playbackEpoch += 1;
         this.speechQueue = [];
         this.isSpeakingQueueActive = false;
         this.currentUtterance = null;
+        this.utteranceStartedAt = 0;
         window._activeUtterance = null;
 
         if ("speechSynthesis" in window) {
@@ -1166,7 +1226,7 @@ class AuraVoiceClient {
         }
         this.activeSourceNodes = [];
         this.nextPlaybackTime = 0;
-        this.isPlayingAudio = false;
+        this.setPlaybackState(false);
     }
 
     renderUserMessage(text, isFinal) {
@@ -1509,6 +1569,8 @@ class AuraVoiceClient {
         if (!text) return;
 
         this.unlockAudioPlayback();
+        this.flushAudioPlayback();
+        this.finalizeOpenAssistantBubble();
         this.renderUserMessage(text, true);
         this.setOrbState("thinking", "Thinking...");
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
