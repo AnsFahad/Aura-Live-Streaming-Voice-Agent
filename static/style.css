@@ -151,6 +151,9 @@ html, body {
     cursor: pointer;
     max-width: 215px;
     padding-right: 0.25rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .voice-select option {
@@ -1077,6 +1080,13 @@ html, body {
 
 /* Tablet / Narrow Desktop Stack */
 @media (max-width: 1099px) {
+    .top-header {
+        height: auto;
+        min-height: 58px;
+        padding: 0.65rem 1.25rem;
+        flex-wrap: wrap;
+    }
+
     .workspace {
         grid-template-columns: 1fr;
     }
@@ -1088,11 +1098,11 @@ html, body {
     }
 
     .panel-stage {
-        min-height: 430px;
+        min-height: 390px;
     }
 
     .panel-stream {
-        height: 460px;
+        height: 450px;
     }
 }
 
@@ -1100,17 +1110,19 @@ html, body {
 @media (max-width: 640px) {
     .top-header {
         height: auto;
-        padding: 0.75rem 1rem;
+        padding: 0.7rem 0.9rem;
         flex-direction: column;
-        align-items: flex-start;
+        align-items: stretch;
+        gap: 0.6rem;
     }
 
     .header-controls {
         width: 100%;
+        gap: 0.5rem;
     }
 
     .control-chip {
-        flex: 1;
+        flex: 1 1 46%;
         min-width: 0;
     }
 
@@ -1120,7 +1132,19 @@ html, body {
     }
 
     .workspace {
-        padding: 0.75rem 1rem;
+        padding: 0.75rem 0.9rem;
+    }
+
+    .panel-stage {
+        min-height: 350px;
+    }
+
+    .panel-stream {
+        height: 420px;
+    }
+
+    .chat-input-bar input {
+        font-size: 16px;
     }
 
     .panel-header-row {

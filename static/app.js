@@ -3,6 +3,7 @@ class AuraVoiceClient {
     constructor() {
         this.ws = null;
         this.audioContext = null;
+        this.captureContext = null;
         this.micStream = null;
         this.workletNode = null;
         this.scriptProcessor = null;
@@ -10,6 +11,8 @@ class AuraVoiceClient {
         this.recognition = null;
         this.recognitionRunning = false;
         this.recognitionStartedAt = 0;
+        this.recognitionFailCount = 0;
+        this.isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent || "");
         this.isRecording = false;
         this.pendingInterimText = "";
         this.interimCommitTimer = null;
@@ -29,6 +32,7 @@ class AuraVoiceClient {
         this.fallbackBrowserVoice = null;
         this.usingCartesiaVoices = false;
         this.sessionTtsMode = null;
+        this.sessionAsrMode = null;
         this._voicesPromise = null;
         this.cartesiaVoiceId = this.getStoredPref("aura_cartesia_voice_id");
         this.savedBrowserVoiceName = this.selectedVoiceName;
@@ -146,6 +150,9 @@ class AuraVoiceClient {
                 this.closeDiagramModal();
             }
         });
+        document.addEventListener("touchstart", () => {
+            this.unlockAudioPlayback();
+        }, { once: true, passive: true });
     }
 
     initMermaid() {
@@ -431,6 +438,7 @@ class AuraVoiceClient {
         this.recognition.onstart = () => {
             this.recognitionRunning = true;
             this.recognitionStartedAt = Date.now();
+            this.recognitionFailCount = 0;
         };
 
         const commitFinalTranscript = (text) => {
@@ -527,6 +535,11 @@ class AuraVoiceClient {
             }
             if (e.error === "network" || e.error === "audio-capture" || e.error === "service-not-allowed") {
                 this.recognitionRunning = false;
+                this.recognitionFailCount += 1;
+                // Avoid Android Chrome microphone beep-loop if OS blocks simultaneous SpeechRecognition
+                if (this.recognitionFailCount > (this.isMobile ? 2 : 6) || this.sessionAsrMode === "deepgram") {
+                    return;
+                }
                 if (this.isRecording && !(this.audioMode === "speakers" && this.isPlayingAudio)) {
                     setTimeout(() => {
                         this.initSpeechRecognition();
@@ -542,17 +555,23 @@ class AuraVoiceClient {
             if (this.pendingInterimText && this.isRecording) {
                 commitFinalTranscript(this.pendingInterimText);
             }
+            if (this.sessionAsrMode === "deepgram") {
+                return;
+            }
             // Do not fight echo-gating while Aura is speaking on laptop speakers
             if (this.isRecording && !(this.audioMode === "speakers" && this.isPlayingAudio)) {
                 setTimeout(() => {
                     this.safeStartRecognition();
-                }, 150);
+                }, this.isMobile ? 400 : 150);
             }
         };
     }
 
     safeStartRecognition() {
+        // When Deepgram live ASR is active, skip browser SpeechRecognition to avoid Android/iOS mic conflicts
+        if (this.sessionAsrMode === "deepgram") return;
         if (!this.isRecording || !this.recognition || this.recognitionRunning) return;
+        if (this.recognitionFailCount > (this.isMobile ? 2 : 6)) return;
         try {
             this.recognition.start();
         } catch (e) {
@@ -680,6 +699,10 @@ class AuraVoiceClient {
                     console.warn("Cartesia WS fallback note:", msg.modes.tts_error);
                 }
                 this.sessionTtsMode = (msg.modes && msg.modes.tts_mode) || "mock";
+                this.sessionAsrMode = (msg.modes && msg.modes.asr_mode) || "mock";
+                if (this.sessionAsrMode === "deepgram" && this.recognition && this.recognitionRunning) {
+                    try { this.recognition.stop(); } catch (e) {}
+                }
                 if (this.valMode) {
                     const modes = msg.modes || {};
                     this.isMockMode = (modes.tts_mode === "mock");
@@ -863,14 +886,51 @@ class AuraVoiceClient {
         }
     }
 
+    ensureAudioContext() {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return null;
+
+        if (!this.audioContext) {
+            try {
+                this.audioContext = new AudioCtx({ sampleRate: 16000 });
+            } catch (e) {
+                this.audioContext = new AudioCtx();
+            }
+        }
+        if (this.audioContext && this.audioContext.state === "suspended") {
+            this.audioContext.resume().catch(() => {});
+        }
+        return this.audioContext;
+    }
+
+    downsampleTo16kPCM(inputData, inRate) {
+        const targetRate = 16000;
+        if (!inRate || inRate === targetRate) {
+            const pcmData = new Int16Array(inputData.length);
+            for (let i = 0; i < inputData.length; i++) {
+                const s = Math.max(-1, Math.min(1, inputData[i]));
+                pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+            }
+            return pcmData.buffer;
+        }
+        const ratio = inRate / targetRate;
+        const outLen = Math.max(1, Math.floor(inputData.length / ratio));
+        const pcmData = new Int16Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+            const pos = i * ratio;
+            const i0 = Math.floor(pos);
+            const i1 = Math.min(i0 + 1, inputData.length - 1);
+            const frac = pos - i0;
+            const sample = inputData[i0] + (inputData[i1] - inputData[i0]) * frac;
+            const s = Math.max(-1, Math.min(1, sample));
+            pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+        }
+        return pcmData.buffer;
+    }
+
     unlockAudioPlayback() {
         try {
-            if (!this.audioContext) {
-                this.audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-            }
-            if (this.audioContext.state === "suspended") {
-                this.audioContext.resume();
-            }
+            this.ensureAudioContext();
         } catch (e) {}
 
         if ("speechSynthesis" in window) {
@@ -878,7 +938,7 @@ class AuraVoiceClient {
                 window.speechSynthesis.resume();
                 // Prime speechSynthesis once synchronously inside a user gesture for Safari/mobile Chrome
                 if (!this.audioUnlocked && !this.isPlayingAudio) {
-                    const primer = new SpeechSynthesisUtterance("");
+                    const primer = new SpeechSynthesisUtterance(" ");
                     primer.volume = 0;
                     window.speechSynthesis.speak(primer);
                 }
@@ -917,59 +977,76 @@ class AuraVoiceClient {
 
     async startMicrophone() {
         try {
-            // Unlock audio synchronously inside click gesture before awaiting mic permissions
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                this.setOrbState("ready", "Microphone requires HTTPS");
+                this.flashStatusSub("Open this site over HTTPS so your mobile browser allows microphone access.");
+                return;
+            }
+
+            // Unlock audio synchronously inside tap gesture before awaiting mic permission
             this.unlockAudioPlayback();
 
-            this.micStream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    channelCount: 1,
-                    sampleRate: 16000,
-                    echoCancellation: true,
-                    noiseSuppression: true,
-                    autoGainControl: true
-                }
-            });
+            try {
+                this.micStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        channelCount: { ideal: 1 },
+                        sampleRate: { ideal: 16000 },
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        autoGainControl: true
+                    }
+                });
+            } catch (constraintErr) {
+                this.micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            }
 
-            const source = this.audioContext.createMediaStreamSource(this.micStream);
+            // Use native-rate captureContext on mobile/Safari if 16kHz context mismatches hardware stream
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            this.captureContext = new AudioCtx();
+            if (this.captureContext.state === "suspended") {
+                await this.captureContext.resume();
+            }
+            const source = this.captureContext.createMediaStreamSource(this.micStream);
 
-            this.zeroGain = this.audioContext.createGain();
+            this.zeroGain = this.captureContext.createGain();
             this.zeroGain.gain.value = 0.0;
 
             try {
-                await this.audioContext.audioWorklet.addModule("/static/pcm-processor.js");
-                this.workletNode = new AudioWorkletNode(this.audioContext, "pcm-processor");
+                await this.captureContext.audioWorklet.addModule("/static/pcm-processor.js?v=20261222j");
+                this.workletNode = new AudioWorkletNode(this.captureContext, "pcm-processor");
                 this.workletNode.port.onmessage = (e) => {
                     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
                         this.ws.send(e.data);
                     }
                 };
                 source.connect(this.workletNode);
+                this.workletNode.connect(this.zeroGain);
+                this.zeroGain.connect(this.captureContext.destination);
             } catch (workletErr) {
-                this.scriptProcessor = this.audioContext.createScriptProcessor(512, 1, 1);
+                const captureRate = this.captureContext.sampleRate;
+                this.scriptProcessor = this.captureContext.createScriptProcessor(2048, 1, 1);
                 this.scriptProcessor.onaudioprocess = (e) => {
                     const inputData = e.inputBuffer.getChannelData(0);
-                    const pcmData = new Int16Array(inputData.length);
-                    for (let i = 0; i < inputData.length; i++) {
-                        const s = Math.max(-1, Math.min(1, inputData[i]));
-                        pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                    }
+                    const pcmBuf = this.downsampleTo16kPCM(inputData, captureRate);
                     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                        this.ws.send(pcmData.buffer);
+                        this.ws.send(pcmBuf);
                     }
                 };
                 source.connect(this.scriptProcessor);
                 this.scriptProcessor.connect(this.zeroGain);
-                this.zeroGain.connect(this.audioContext.destination);
+                this.zeroGain.connect(this.captureContext.destination);
             }
 
             this.isRecording = true;
+            this.recognitionFailCount = 0;
             this.safeStartRecognition();
 
             this.setToggleButtonRecording(true);
             this.setOrbState("listening", "Listening... Speak naturally");
         } catch (err) {
             console.error("Microphone access error:", err);
-            alert("Microphone permission denied or device not found: " + err.message);
+            this.setOrbState("ready", "Microphone unavailable");
+            this.flashStatusSub("Allow microphone permission in browser settings, or type below.");
         }
     }
 
@@ -986,6 +1063,10 @@ class AuraVoiceClient {
             this.scriptProcessor.disconnect();
             this.scriptProcessor = null;
         }
+        if (this.captureContext) {
+            try { this.captureContext.close(); } catch (e) {}
+            this.captureContext = null;
+        }
         if (this.recognition) {
             try { this.recognition.stop(); } catch (e) {}
         }
@@ -997,9 +1078,7 @@ class AuraVoiceClient {
     }
 
     queueAudioChunk(arrayBuffer) {
-        if (!this.audioContext) {
-            this.audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-        }
+        if (!this.ensureAudioContext()) return;
 
         const evenLen = arrayBuffer.byteLength - (arrayBuffer.byteLength % 2);
         if (evenLen <= 0) return;
