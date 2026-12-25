@@ -56,6 +56,9 @@ class DeepgramStreamingASR:
         if not self.is_mock and self.ws:
             try:
                 await self.ws.send(pcm_bytes)
+            except websockets.exceptions.ConnectionClosed:
+                logger.warning("Deepgram WS closed while sending audio; awaiting reconnect.")
+                self.ws = None
             except Exception as e:
                 logger.error(f"Error streaming audio to Deepgram: {e}")
 
@@ -84,30 +87,55 @@ class DeepgramStreamingASR:
                     break
             return
 
-        try:
-            while self._connected and self.ws:
-                msg = await self.ws.recv()
-                if isinstance(msg, str):
-                    data = json.loads(msg)
-                    channel = data.get("channel", {})
-                    alternatives = channel.get("alternatives", [])
-                    if alternatives:
-                        transcript = alternatives[0].get("transcript", "").strip()
-                        is_final = data.get("is_final", False)
-                        speech_final = data.get("speech_final", False)
+        while self._connected:
+            try:
+                if not self.ws:
+                    await asyncio.sleep(0.2)
+                    continue
 
-                        if transcript:
-                            yield {
-                                "type": "final" if is_final else "partial",
-                                "text": transcript,
-                                "is_final": is_final,
-                                "speech_final": speech_final
-                            }
-        except asyncio.CancelledError:
-            logger.info("Deepgram receiver task cancelled.")
-            raise
-        except Exception as e:
-            logger.error(f"Deepgram receive error: {e}")
+                msg = await self.ws.recv()
+                if not isinstance(msg, str):
+                    continue
+
+                data = json.loads(msg)
+                if not isinstance(data, dict):
+                    continue
+
+                # Ignore Deepgram non-transcript events (SpeechStarted has channel=[0, 1] list, Metadata, etc.)
+                channel = data.get("channel")
+                if not isinstance(channel, dict):
+                    continue
+
+                alternatives = channel.get("alternatives")
+                if not isinstance(alternatives, list) or not alternatives:
+                    continue
+
+                first_alt = alternatives[0]
+                if not isinstance(first_alt, dict):
+                    continue
+
+                transcript = (first_alt.get("transcript") or "").strip()
+                is_final = bool(data.get("is_final", False))
+                speech_final = bool(data.get("speech_final", False))
+
+                if transcript:
+                    yield {
+                        "type": "final" if is_final else "partial",
+                        "text": transcript,
+                        "is_final": is_final,
+                        "speech_final": speech_final
+                    }
+            except asyncio.CancelledError:
+                logger.info("Deepgram receiver task cancelled.")
+                raise
+            except websockets.exceptions.ConnectionClosed as e:
+                logger.warning(f"Deepgram WS closed ({e}); reconnecting...")
+                self.ws = None
+                await asyncio.sleep(0.5)
+                await self.connect()
+            except Exception as e:
+                logger.error(f"Deepgram receive notice: {e}")
+                await asyncio.sleep(0.1)
 
     async def close(self):
         """Closes the ASR stream."""

@@ -172,8 +172,16 @@ class CartesiaStreamingTTS:
                 last_err = str(e)
                 logger.warning(f"Cartesia WebSocket connect failed (version={version}): {e}")
                 self.ws = None
+                if any(code in last_err for code in ("401", "402", "403")):
+                    # Auth/billing rejection cannot be fixed by /tts/bytes; switch immediately to browser TTS
+                    self.connect_error = last_err
+                    self.is_mock = True
+                    self.use_http_fallback = False
+                    self._connected = True
+                    logger.warning(f"Cartesia rejected connection ({last_err}); falling back to browser TTS.")
+                    return
 
-        # Keep Cartesia active via REST HTTP streaming (/tts/bytes) rather than dropping to mock mode
+        # Keep Cartesia active via REST HTTP streaming (/tts/bytes) only for WS-specific failures
         self.connect_error = last_err
         self.use_http_fallback = True
         self._connected = True

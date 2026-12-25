@@ -5,6 +5,7 @@ from app.config import settings
 from app.vad.silero import SileroVAD, VoiceActivityDetector
 from app.llm.sentence_buffer import SentenceBoundaryBuffer
 from app.tts.cartesia_stream import CartesiaStreamingTTS
+from app.asr.deepgram_stream import DeepgramStreamingASR
 
 def test_silero_vad_initialization():
     assert os.path.exists(settings.VAD_MODEL_PATH), "VAD ONNX model file must exist"
@@ -98,3 +99,45 @@ def test_cartesia_set_voice_updates_active_voice():
     assert original_voice != ""
     assert tts._format_voice_param("abc", "2026-08-14") == "abc"
     assert tts._format_voice_param("abc", "2025-04-16") == {"mode": "id", "id": "abc"}
+
+
+def test_deepgram_receive_handles_list_channel_events():
+    import asyncio
+    import json
+
+    class FakeDeepgramWS:
+        def __init__(self, frames):
+            self._frames = list(frames)
+
+        async def recv(self):
+            if not self._frames:
+                raise asyncio.CancelledError()
+            return self._frames.pop(0)
+
+    async def _run():
+        asr = DeepgramStreamingASR()
+        asr.is_mock = False
+        asr._connected = True
+        asr.ws = FakeDeepgramWS([
+            json.dumps({"type": "SpeechStarted", "channel": [0, 1], "timestamp": 1.2}),
+            json.dumps({"type": "Metadata", "request_id": "req-1"}),
+            json.dumps({
+                "type": "Results",
+                "is_final": True,
+                "speech_final": True,
+                "channel": {"alternatives": [{"transcript": "hello aura"}]}
+            }),
+        ])
+
+        events = []
+        try:
+            async for ev in asr.receive_transcripts():
+                events.append(ev)
+        except asyncio.CancelledError:
+            pass
+        return events
+
+    events = asyncio.run(_run())
+    assert len(events) == 1
+    assert events[0]["text"] == "hello aura"
+    assert events[0]["is_final"] is True

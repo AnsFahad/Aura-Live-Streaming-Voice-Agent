@@ -724,6 +724,21 @@ class AuraVoiceClient {
                 console.log("Backend TTS voice updated:", msg.voice_id);
                 break;
 
+            case "tts_mode_changed":
+                this.sessionTtsMode = msg.tts_mode || "mock";
+                this.isMockMode = (this.sessionTtsMode === "mock");
+                if (this.valMode) {
+                    this.valMode.textContent = this.isMockMode ? "Simulation" : "Production";
+                }
+                if (this.isMockMode) {
+                    this.usingCartesiaVoices = false;
+                    if (this.populateBrowserVoices) this.populateBrowserVoices();
+                    if (msg.tts_error) {
+                        console.warn("TTS switched to browser fallback:", msg.tts_error);
+                    }
+                }
+                break;
+
             case "vad_activity":
                 this.updateVadMeter(msg.speech_prob);
                 if (msg.is_speaking && !this.isPlayingAudio) {

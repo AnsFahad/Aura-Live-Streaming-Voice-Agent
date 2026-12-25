@@ -305,6 +305,12 @@ class SessionContext:
         # Automatic fallback to browser speech synthesis if Cartesia yielded no audio
         if bytes_sent == 0:
             logger.warning("Cartesia yielded 0 audio bytes; falling back to browser speak_sentence.")
+            if self.tts.is_mock:
+                await self._send_control({
+                    "type": "tts_mode_changed",
+                    "tts_mode": "mock",
+                    "tts_error": self.tts.connect_error
+                })
             await self._send_control({
                 "type": "speak_sentence",
                 "text": spoken_text,
